@@ -7,7 +7,7 @@ reeve runs agents beside your session. Two rules aren't optional:
 
 ## Named workers: work that outlives this session
 
-`reeve run --name NAME --cwd DIR -- "PROMPT"` starts a named worker. It outlives your session and reports to `~/.local/state/reeve/reports/NAME.md`. Pass the project root as `--cwd` for its `.claude/` setup.
+`reeve run --name NAME --cwd DIR -- "PROMPT"` starts a named worker. It reports to `~/.local/state/reeve/reports/NAME.md`. Pass the project root as `--cwd` for its `.claude/` setup.
 
 Inside Herdr each worker gets its own tab, where the user sees and answers it; use `reeve run`, not Herdr's agent commands. Outside Herdr it is a Claude Code background session (`--bg`, for that case only). `--force` skips reeve's safety checks.
 
@@ -55,11 +55,11 @@ Heavy means test suites, e2e (even one spec), local CI, typecheck, lint, builds 
 ```sh
 reeve heavy -- cargo test
 reeve heavy --label e2e -- pnpm test:e2e
-reeve heavy --priority low --label bench -- ./bench.sh   # yields to other runs
+reeve heavy --priority low -- ./bench.sh   # yields
 reeve heavy ls           # who runs, waits and why
 ```
 
-If in doubt, queue it; one unit test can skip it. It limits load, not collisions. Prefer isolation (a per-run database or port); for a resource that can't be split, add `--lock KEY`: one run per key, freed on exit.
+If in doubt, queue it; one unit test can skip it. It limits load, not collisions. Prefer isolation (a per-run database or port); for a resource that can't be split, add `--lock KEY`: one run per key, freed on exit. `--exclusive` (game runs) pauses the other runs.
 
 Runs time out after 30 minutes with a slot (exit 124): start e2e runs narrow; `--timeout 45m` is for a full run.
 
