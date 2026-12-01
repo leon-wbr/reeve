@@ -867,3 +867,205 @@ fn ls_shows_a_running_jobs_limit_and_elapsed_time() {
     assert!(o.contains("no limit"), "{o}");
     stop(c);
 }
+
+/// A run that appends a line to `<label>.ticks` every 50 ms for up to 30 s, ticking when returned.
+fn ticker(state: &Path, label: &str, args: &[&str]) -> Child {
+    let script = format!(
+        "i=0; while [ $i -lt 600 ]; do echo >> {}/{label}.ticks; i=$((i+1)); sleep 0.05; done",
+        state.display()
+    );
+    let c = heavy(state, args)
+        .args(["--label", label, "--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    wait_for("the run to tick", || ticks(state, label) > 0);
+    c
+}
+
+fn ticks(state: &Path, label: &str) -> u64 {
+    std::fs::metadata(state.join(format!("{label}.ticks"))).map_or(0, |m| m.len())
+}
+
+/// Whether the run `label` ticks within half a second.
+fn ticking(state: &Path, label: &str) -> bool {
+    let before = ticks(state, label);
+    std::thread::sleep(Duration::from_millis(500));
+    ticks(state, label) > before
+}
+
+fn resumes(state: &Path, label: &str, after: &str) {
+    let before = ticks(state, label);
+    wait_for(&format!("{label} to resume after {after}"), || {
+        ticks(state, label) > before
+    });
+}
+
+/// An exclusive run `game` that has started and goes on until `release` (or 30 s). It asks for
+/// one slot, so with another run going it has none free.
+fn game(state: &Path, args: &[&str]) -> Child {
+    let script = format!(
+        "touch {0}/game.started; i=0; \
+         while [ ! -e {0}/game.release ] && [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done",
+        state.display()
+    );
+    let c = heavy(state, &["--exclusive", "--slots", "1", "--label", "game"])
+        .args(args)
+        .args(["--", "sh", "-c", &script])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the exclusive run to start", || {
+        state.join("game.started").exists()
+    });
+    c
+}
+
+fn release(state: &Path) {
+    std::fs::write(state.join("game.release"), "").unwrap();
+}
+
+#[test]
+fn an_exclusive_run_pauses_the_others_holds_new_starts_and_resumes_them() {
+    let d = tempfile::tempdir().unwrap();
+    let job = ticker(d.path(), "job", &["--slots", "1"]);
+    let game = game(d.path(), &[]);
+    assert!(!ticking(d.path(), "job"), "the other run wasn't paused");
+    // Neither slots nor memory keep this one waiting.
+    let mut later = heavy(d.path(), &["--slots", "8", "--min-free", "0"])
+        .args(["--label", "later", "--", "true"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for("the new run to queue", || files(d.path(), "queue") == 1);
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(later.try_wait().unwrap().is_none(), "a run started anyway");
+    let ls = stdout(&run(d.path(), &["ls"]));
+    for (state, has) in [
+        ("paused", "paused for exclusive run game (pid "),
+        ("running", "  exclusive"),
+        ("waiting", "waits for exclusive run game (pid "),
+    ] {
+        assert!(
+            ls.lines().any(|l| l.starts_with(state) && l.contains(has)),
+            "no {state} line with `{has}` in:\n{ls}"
+        );
+    }
+    assert!(!ticking(d.path(), "job"), "a later call resumed it");
+    release(d.path());
+    assert!(finish(game, 10).status.success());
+    let o = finish(later, 10);
+    assert!(o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("waiting for exclusive run game"), "{err}");
+    resumes(d.path(), "job", "the exclusive run ended");
+    stop(job);
+}
+
+#[test]
+fn paused_runs_resume_when_the_exclusive_run_is_interrupted_times_out_or_is_killed() {
+    for how in ["interrupt", "timeout", "kill"] {
+        let d = tempfile::tempdir().unwrap();
+        let job = ticker(d.path(), "job", &[]);
+        let limit = if how == "timeout" { "3s" } else { "1m" };
+        let game = game(d.path(), &["--timeout", limit]);
+        assert!(!ticking(d.path(), "job"), "{how}: not paused");
+        match how {
+            "interrupt" => {
+                unsafe { libc::kill(game.id() as i32, libc::SIGINT) };
+            }
+            // Its reeve process gets no chance to resume anyone, its command runs on, and no
+            // further reeve heavy call is made.
+            "kill" => {
+                let runner = pid_of(d.path(), "game");
+                unsafe { libc::kill(runner, libc::SIGKILL) };
+            }
+            _ => {}
+        }
+        resumes(d.path(), "job", how);
+        finish(game, 10);
+        release(d.path());
+        stop(job);
+    }
+}
+
+/// Whether the process is stopped, as by SIGSTOP.
+fn frozen(pid: i32) -> bool {
+    let o = Command::new("ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .output()
+        .unwrap();
+    stdout(&o).trim_start().starts_with('T')
+}
+
+#[test]
+fn the_next_call_resumes_what_a_dead_exclusive_run_left_paused() {
+    use std::os::unix::process::CommandExt;
+    let d = tempfile::tempdir().unwrap();
+    let mut left = Command::new("sleep")
+        .arg("30")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let pid = left.id() as i32;
+    let paused = d.path().join("paused");
+    std::fs::create_dir_all(&paused).unwrap();
+    std::fs::write(paused.join(pid.to_string()), "").unwrap();
+    unsafe { libc::kill(-pid, libc::SIGSTOP) };
+    wait_for("it to stop", || frozen(pid));
+    run(d.path(), &["ls"]);
+    wait_for("it to resume", || !frozen(pid));
+    assert_eq!(std::fs::read_dir(paused).unwrap().count(), 0);
+    left.kill().unwrap();
+    left.wait().unwrap();
+}
+
+#[test]
+fn paused_time_does_not_count_against_the_limit_or_the_run_time() {
+    let d = tempfile::tempdir().unwrap();
+    let started = d.path().join("started");
+    let script = format!("touch {}; sleep 30", started.display());
+    let mut job = heavy(d.path(), &["--timeout", "2s", "--label", "job"])
+        .args(["--", "sh", "-c", &script])
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for("the job to start", || started.exists());
+    let game = game(d.path(), &[]);
+    // Paused for longer than its whole limit.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(job.try_wait().unwrap().is_none(), "timed out while paused");
+    release(d.path());
+    assert!(finish(game, 10).status.success());
+    // The limit still holds for the time it does run.
+    assert_eq!(finish(job, 10).status.code(), Some(124));
+    let ev = events(d.path());
+    let e = ev.iter().find(|e| e["label"] == "job").unwrap();
+    let ran = e["heavy_run_ms"].as_u64().unwrap();
+    // Its 2 s limit, well short of the 5 s and more it was around for.
+    assert!((1900..4000).contains(&ran), "{ran}");
+}
+
+#[test]
+fn stopping_a_paused_run_lets_it_end_while_the_exclusive_run_goes_on() {
+    let d = tempfile::tempdir().unwrap();
+    let started = d.path().join("started");
+    let cleaned = d.path().join("cleaned");
+    let script = format!(
+        "trap 'touch {}; exit 0' TERM; touch {}; i=0; \
+         while [ $i -lt 600 ]; do i=$((i+1)); sleep 0.05; done",
+        cleaned.display(),
+        started.display()
+    );
+    let job = heavy(d.path(), &["--label", "job", "--", "sh", "-c", &script])
+        .spawn()
+        .unwrap();
+    wait_for("the job to start", || started.exists());
+    let mut game = game(d.path(), &[]);
+    run(d.path(), &["stop", &pid_of(d.path(), "job").to_string()]);
+    // Well within the grace period, after which it would be killed without cleaning up.
+    assert_eq!(finish(job, 4).status.code(), Some(143));
+    assert!(cleaned.exists(), "it couldn't act on the signal");
+    assert!(game.try_wait().unwrap().is_none());
+    release(d.path());
+    assert!(finish(game, 10).status.success());
+}

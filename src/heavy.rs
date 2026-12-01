@@ -14,6 +14,7 @@ use crate::sched::{self, Expect, History, Priority, Room, Turn};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -60,6 +61,12 @@ pub struct Entry {
     pub expect: Option<Expect>,
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     pub priority: Priority,
+    /// Every other run's command is paused while it runs; see [`Queue::reconcile`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exclusive: bool,
+    /// Its command is being stopped or cleaned up, so it isn't paused any more.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ending: bool,
 }
 
 impl Entry {
@@ -88,7 +95,7 @@ pub struct Held {
 }
 
 /// Why a waiter didn't get a slot.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Wait {
     /// This many are ahead in line, and one of them could start now.
     Ahead(usize),
@@ -96,6 +103,8 @@ pub enum Wait {
     Slots { ahead: usize, running: usize },
     /// It could start, but less memory is free than the floor, in GB.
     Memory { free: f64, floor: f64 },
+    /// This exclusive run is going, and nothing starts until it ends.
+    Exclusive { label: String, pid: u32 },
 }
 
 impl Wait {
@@ -105,6 +114,7 @@ impl Wait {
             Wait::Ahead(n) => (0, n, 0),
             Wait::Slots { ahead, running } => (1, ahead, running),
             Wait::Memory { .. } => (2, 0, 0),
+            Wait::Exclusive { pid, .. } => (3, pid as usize, 0),
         }
     }
 }
@@ -121,6 +131,9 @@ impl std::fmt::Display for Wait {
                 "waiting for memory: {free:.1} GB free, below the {floor:.1} GB floor \
                  (REEVE_HEAVY_MIN_FREE)"
             ),
+            Wait::Exclusive { ref label, pid } => {
+                write!(f, "waiting for exclusive run {label} (pid {pid}) to end")
+            }
         }
     }
 }
@@ -287,6 +300,84 @@ impl Queue {
         live(&self.slots_dir())
     }
 
+    /// The running exclusive run whose reeve heavy is alive. One whose process is gone holds
+    /// nobody, even while its command runs on.
+    pub fn exclusive(&self) -> Option<Entry> {
+        scan(&self.slots_dir())
+            .into_iter()
+            .find_map(|(e, owned)| (owned && e.exclusive).then_some(e))
+    }
+
+    /// Process groups stopped for an exclusive run, one empty file each.
+    fn paused_dir(&self) -> PathBuf {
+        self.root.join("paused")
+    }
+
+    fn paused(&self) -> Vec<u32> {
+        fs::read_dir(self.paused_dir())
+            .into_iter()
+            .flatten()
+            .filter_map(|f| f.ok()?.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    fn is_paused(&self, e: &Entry) -> bool {
+        e.group
+            .is_some_and(|g| self.paused_dir().join(g.to_string()).exists())
+    }
+
+    /// While an exclusive run goes, stops every other run's command group; once it is gone,
+    /// however it went, lets the stopped groups go on. Every `reeve heavy` call does this, and so
+    /// does each run's reeve heavy while its command runs, so no group stays stopped.
+    pub fn reconcile(&self) -> io::Result<()> {
+        if self.exclusive().is_none() && self.paused().is_empty() {
+            return Ok(());
+        }
+        let _lock = self.lock()?;
+        let Some(holder) = self.exclusive() else {
+            self.paused().into_iter().for_each(|g| self.resume(g));
+            return Ok(());
+        };
+        fs::create_dir_all(self.paused_dir())?;
+        for e in self.running() {
+            if let Some(g) = e.group.filter(|_| e.pid != holder.pid && !e.ending) {
+                // Recorded first, so no group is ever stopped without a trace.
+                File::create(self.paused_dir().join(g.to_string()))?;
+                signal_group(g, libc::SIGSTOP);
+            }
+        }
+        Ok(())
+    }
+
+    fn resume(&self, group: u32) {
+        signal_group(group, libc::SIGCONT);
+        let _ = fs::remove_file(self.paused_dir().join(group.to_string()));
+    }
+
+    /// Takes a run whose command is ending out of any pause, for good: a stopped process can't
+    /// act on a signal.
+    fn release(&self, slot: &mut Held) -> io::Result<()> {
+        let _lock = self.lock()?;
+        slot.entry.group.into_iter().for_each(|g| self.resume(g));
+        let ending = Entry {
+            ending: true,
+            ..slot.entry.clone()
+        };
+        self.update(slot, ending)
+    }
+
+    /// Held for a moment around claims and pauses, which must not interleave.
+    fn lock(&self) -> io::Result<File> {
+        fs::create_dir_all(&self.root)?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(self.root.join("lock"))?;
+        lock.lock()?;
+        Ok(lock)
+    }
+
     /// The named workers with a job running, queued or waiting for a lock: an idle one of
     /// these waits on its own job, which isn't news for whoever follows it.
     pub fn busy_workers(&self) -> std::collections::HashSet<String> {
@@ -297,19 +388,15 @@ impl Queue {
             .collect()
     }
 
-    /// Takes a slot for the ticket's owner if nobody ahead in line could start, a slot it may
-    /// use is free (an express one too, for a run expected to be short; see [`sched`]), and,
-    /// when another heavy run is already going, enough memory is free. The first run always
-    /// gets its slot, so a machine that is short of memory still makes progress, one at a time.
+    /// Takes a slot for the ticket's owner if no exclusive run is going or ahead in line, nobody
+    /// ahead could start, a slot it may use is free (an express one too, for a run expected to be
+    /// short; see [`sched`]), and, when another heavy run is already going, enough memory is
+    /// free. The first run always gets its slot, so a machine that is short of memory still makes
+    /// progress, one at a time. An exclusive run pauses the others, so it needs no slot or memory
+    /// and only another exclusive run goes before it.
     pub fn try_claim(&self, ticket: &mut Held, gate: &Gate) -> io::Result<Claim> {
-        fs::create_dir_all(&self.root)?;
         // Without the lock, two waiters could both count a free slot before either takes it.
-        let lock = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(self.root.join("lock"))?;
-        lock.lock()?;
+        let _lock = self.lock()?;
         let e = ticket.entry.clone();
         let mut waiting = self.waiting();
         if !waiting.iter().any(|w| w.pid == e.pid) {
@@ -320,32 +407,16 @@ impl Queue {
             .iter()
             .position(|w| w.pid == e.pid)
             .unwrap_or(waiting.len());
-        let now = now_ms();
-        let running: Vec<bool> = self.running().iter().map(|r| r.short(true, now)).collect();
-        let ahead: Vec<bool> = waiting[..at].iter().map(|w| w.short(false, now)).collect();
-        let room = Room {
-            slots: gate.slots,
-            express: gate.express,
-        };
-        match room.turn(&ahead, e.short(false, now), &running) {
-            Turn::Ahead => return Ok(Claim::Wait(Wait::Ahead(at))),
-            Turn::Full => {
-                return Ok(Claim::Wait(Wait::Slots {
-                    ahead: at,
-                    running: running.len(),
-                }));
-            }
-            Turn::Go => {}
+        if let Some(Entry { label, pid, .. }) = self.exclusive() {
+            return Ok(Claim::Wait(Wait::Exclusive { label, pid }));
         }
-        if !running.is_empty()
-            && gate.min_free_gb > 0.0
-            && let Some(m) = (gate.probe)()
-            && m.free_gb() < gate.min_free_gb
+        if waiting[..at].iter().any(|w| w.exclusive) {
+            return Ok(Claim::Wait(Wait::Ahead(at)));
+        }
+        if !e.exclusive
+            && let Some(wait) = self.no_room(&e, &waiting[..at], gate)
         {
-            return Ok(Claim::Wait(Wait::Memory {
-                free: m.free_gb(),
-                floor: gate.min_free_gb,
-            }));
+            return Ok(Claim::Wait(wait));
         }
         let slot = put(
             &self.slots_dir().join(format!("{}.json", e.pid)),
@@ -358,6 +429,35 @@ impl Queue {
         Ok(Claim::Slot(Box::new(slot)))
     }
 
+    /// Why `e`, with `ahead` of it in line, can't start for lack of a slot or memory.
+    fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate) -> Option<Wait> {
+        let now = now_ms();
+        let running: Vec<bool> = self.running().iter().map(|r| r.short(true, now)).collect();
+        let short: Vec<bool> = ahead.iter().map(|w| w.short(false, now)).collect();
+        let room = Room {
+            slots: gate.slots,
+            express: gate.express,
+        };
+        match room.turn(&short, e.short(false, now), &running) {
+            Turn::Ahead => return Some(Wait::Ahead(ahead.len())),
+            Turn::Full => {
+                return Some(Wait::Slots {
+                    ahead: ahead.len(),
+                    running: running.len(),
+                });
+            }
+            Turn::Go => {}
+        }
+        if running.is_empty() || gate.min_free_gb <= 0.0 {
+            return None;
+        }
+        let free = (gate.probe)()?.free_gb();
+        (free < gate.min_free_gb).then_some(Wait::Memory {
+            free,
+            floor: gate.min_free_gb,
+        })
+    }
+
     /// Rewrites a slot, e.g. to record the command's process group.
     pub fn update(&self, slot: &mut Held, e: Entry) -> io::Result<()> {
         *slot = put(&slot.path, &e)?;
@@ -368,6 +468,10 @@ impl Queue {
     pub fn drop(&self, held: Held) {
         let _ = fs::remove_file(self.why_dir().join(held.entry.pid.to_string()));
         let _ = fs::remove_file(&held.path);
+        if held.entry.exclusive {
+            // Should this fail, the paused runs' own reeve heavy resumes them a moment later.
+            let _ = self.reconcile();
+        }
     }
 
     fn say_why(&self, pid: u32, why: &str) {
@@ -445,6 +549,11 @@ fn put(path: &Path, e: &Entry) -> io::Result<Held> {
 
 /// Entries sorted by file name. Files whose owner is gone are removed.
 fn live(dir: &Path) -> Vec<Entry> {
+    scan(dir).into_iter().map(|(e, _)| e).collect()
+}
+
+/// [`live`], saying of each entry whether its owner is alive or only its command's group.
+fn scan(dir: &Path) -> Vec<(Entry, bool)> {
     let Ok(rd) = fs::read_dir(dir) else {
         return vec![];
     };
@@ -456,15 +565,24 @@ fn live(dir: &Path) -> Vec<Entry> {
     paths
         .into_iter()
         .filter_map(|p| {
-            let f = File::open(&p).ok()?;
-            let owned = matches!(f.try_lock(), Err(TryLockError::WouldBlock));
-            let e = serde_json::from_reader::<_, Entry>(&f)
-                .ok()
-                .filter(|e| owned || e.group.is_some_and(group_alive));
-            if e.is_none() {
-                let _ = fs::remove_file(&p);
+            loop {
+                let f = File::open(&p).ok()?;
+                // Shared, so that two readers never take each other for the owner.
+                let owned = matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock));
+                let e = serde_json::from_reader::<_, Entry>(&f)
+                    .ok()
+                    .filter(|e| owned || e.group.is_some_and(group_alive));
+                if let Some(e) = e {
+                    return Some((e, owned));
+                }
+                // `put` may have replaced the file since it was opened, which unlocks the old
+                // one; then the new one is read.
+                let ino = |m: io::Result<fs::Metadata>| m.ok().map(|m| m.ino());
+                if ino(f.metadata()) == ino(fs::metadata(&p)) {
+                    let _ = fs::remove_file(&p);
+                    return None;
+                }
             }
-            e
         })
         .collect()
 }
@@ -476,6 +594,16 @@ fn group_alive(pgid: u32) -> bool {
     pgid > 0
         && (unsafe { libc::kill(-pgid, 0) } == 0
             || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+}
+
+/// Signals a command's process group, but never our own, which a call from inside a run is in.
+fn signal_group(pgid: u32, sig: i32) {
+    if let Ok(pgid) = i32::try_from(pgid)
+        && pgid > 1
+        && pgid != unsafe { libc::getpgrp() }
+    {
+        unsafe { libc::kill(-pgid, sig) };
+    }
 }
 
 fn now_ms() -> u64 {
@@ -559,6 +687,11 @@ pub struct Args {
     /// for every 30 minutes it has waited
     #[arg(long, value_enum, default_value_t)]
     priority: Priority,
+    /// Run alone, e.g. a game run: every other heavy run's command is paused (SIGSTOP) until
+    /// this one ends, and new ones wait. It needs no free slot and waits only for another
+    /// exclusive run (and --lock). Paused time doesn't count against a run's --timeout
+    #[arg(long)]
+    exclusive: bool,
     /// Longest the command may run once it has a slot (e.g. 45m, 90s). At the limit its process
     /// group is stopped and reeve heavy exits 124. Start visual/e2e runs narrow rather than
     /// raising this; prefer a large value to `none`, which removes the limit
@@ -667,6 +800,8 @@ struct Job {
     cwd: String,
     #[serde(default, skip_serializing_if = "Priority::is_normal")]
     priority: Priority,
+    #[serde(default)]
+    exclusive: bool,
 }
 
 /// How a detached job ended, in `jobs/ID/result.json`.
@@ -700,11 +835,20 @@ pub fn main(
     worker: impl FnOnce() -> Option<String>,
 ) -> io::Result<i32> {
     let q = Queue::at(Queue::default_root());
+    // Resumes whatever an exclusive run that died left paused.
+    let _ = q.reconcile();
     match args.sub {
         Some(Sub::Ls) => {
             let now = now_ms();
             let (running, waiting, lock_waiting) = (q.running(), q.waiting(), q.lock_waiting());
-            let why = |pid| q.why(pid);
+            let holder = q.exclusive();
+            let why = |pid| match (&holder, running.iter().find(|e| e.pid == pid)) {
+                (Some(x), Some(e)) if q.is_paused(e) => Some(format!(
+                    "paused for exclusive run {} (pid {})",
+                    x.label, x.pid
+                )),
+                _ => q.why(pid),
+            };
             print!(
                 "{}",
                 ls(
@@ -780,6 +924,7 @@ pub fn main(
     if interactive {
         let me = Entry {
             priority: args.priority,
+            exclusive: args.exclusive,
             ..entry(std::process::id(), label, args.lock.clone(), None)
         };
         return run(&q, me, &args.cmd, &gate, args.timeout, true, ev);
@@ -795,6 +940,7 @@ pub fn main(
         limit_ms: args.timeout.map(|l| l.as_millis() as u64),
         cwd: cwd(),
         priority: args.priority,
+        exclusive: args.exclusive,
     };
     // The runner logs the run's event, whether or not anyone still follows it.
     ev.skip = true;
@@ -823,6 +969,8 @@ fn entry(pid: u32, label: String, lock: Option<String>, job: Option<String>) -> 
         worker: None,
         expect: None,
         priority: Priority::Normal,
+        exclusive: false,
+        ending: false,
     }
 }
 
@@ -910,6 +1058,7 @@ fn runner(q: &Queue, dir: &Path, worker: impl FnOnce() -> Option<String>) -> io:
     let me = Entry {
         worker: worker.clone(),
         priority: job.priority,
+        exclusive: job.exclusive,
         ..entry(
             std::process::id(),
             job.label.clone(),
@@ -1161,6 +1310,10 @@ fn run(
         q.drop(slot);
         return Ok(128 + sig);
     }
+    // An exclusive run pauses the others before its command starts.
+    if let Err(err) = q.reconcile() {
+        eprintln!("reeve heavy: could not pause or resume other runs: {err}");
+    }
     let mut c = Command::new(&cmd[0]);
     c.args(&cmd[1..]).env(ENV, "1");
     if !interactive {
@@ -1191,14 +1344,14 @@ fn run(
     } else {
         -(child.id() as i32)
     };
-    let ran = Instant::now();
-    let (status, timed_out) = wait(&mut child, target, limit.map(|l| ran + l));
-    ev.heavy_run_ms = Some(ran.elapsed().as_millis() as u64);
+    let (status, timed_out, ran) = wait(q, &mut slot, &mut child, target, limit);
+    ev.heavy_run_ms = Some(ran.as_millis() as u64);
     if let Some(l) = limit {
         ev.heavy_limit_ms = Some(l.as_millis() as u64);
         ev.timed_out = timed_out.then_some(true);
     }
     if !interactive {
+        let _ = q.release(&mut slot);
         kill_group(target);
     }
     q.drop(slot);
@@ -1261,24 +1414,46 @@ fn take_lock(q: &Queue, key: &str, me: &Entry, interactive: bool) -> io::Result<
 }
 
 /// Waits for the command, passing on any signal reeve heavy gets. It is killed if it hasn't
-/// stopped after `GRACE`, or at once on a second signal. At `limit` it is stopped the same way
-/// as if signalled; the flag says that happened.
-fn wait(child: &mut Child, target: i32, limit: Option<Instant>) -> (ExitStatus, bool) {
+/// stopped after `GRACE`, or at once on a second signal. Once it has run for `limit` it is
+/// stopped the same way as if signalled; the flag says that happened. Time paused for an
+/// exclusive run counts neither towards the limit nor in the run time returned.
+fn wait(
+    q: &Queue,
+    slot: &mut Held,
+    child: &mut Child,
+    target: i32,
+    limit: Limit,
+) -> (ExitStatus, bool, Duration) {
     let mut forwarded = None;
     let mut deadline = None;
     let mut timed_out = false;
+    let mut ran = Duration::ZERO;
+    let (mut last, mut check) = (Instant::now(), Instant::now());
     loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            return (status, timed_out);
+        let now = Instant::now();
+        if !q.is_paused(&slot.entry) {
+            ran += now - last;
         }
-        if !timed_out && limit.is_some_and(|l| Instant::now() >= l) {
+        last = now;
+        if let Ok(Some(status)) = child.try_wait() {
+            return (status, timed_out, ran);
+        }
+        if now >= check {
+            let _ = q.reconcile();
+            check = now + POLL;
+        }
+        let mut send = |sig| {
+            unsafe { libc::kill(target, sig) };
+            let _ = q.release(slot);
+        };
+        if !timed_out && limit.is_some_and(|l| ran >= l) {
             timed_out = true;
-            unsafe { libc::kill(target, libc::SIGTERM) };
+            send(libc::SIGTERM);
             deadline.get_or_insert(Instant::now() + GRACE);
         }
         if let Some(sig) = stopped().filter(|&s| forwarded != Some(s)) {
             forwarded = Some(sig);
-            unsafe { libc::kill(target, sig) };
+            send(sig);
             deadline.get_or_insert(Instant::now() + GRACE);
         }
         if deadline.is_some_and(|d| Instant::now() > d) || HITS.load(Ordering::SeqCst) > 1 {
@@ -1334,6 +1509,8 @@ fn ls(
     let mut s: String = rows
         .iter()
         .map(|(state, e)| {
+            let paused = why(e.pid).filter(|w| *state == "running" && w.starts_with("paused "));
+            let state = if paused.is_some() { "paused" } else { *state };
             // A run that is in the lock list waits for its key; any other with a key holds it.
             let in_lock_list = lock_waiting.contains(e);
             let lock = match &e.lock {
@@ -1341,19 +1518,22 @@ fn ls(
                 Some(k) => format!("  holds lock {k}"),
                 None => String::new(),
             };
-            let limit = match (*state, e.limit_ms) {
-                ("running", Some(ms)) => format!("  limit {}", show_limit(ms)),
-                ("running", None) => "  no limit".into(),
-                _ => String::new(),
+            let limit = match e.limit_ms {
+                _ if state == "waiting" => String::new(),
+                Some(ms) => format!("  limit {}", show_limit(ms)),
+                None => "  no limit".into(),
             };
-            let reason = match *state {
+            let reason = match state {
                 "waiting" if !in_lock_list => why(e.pid)
                     .map(|w| format!("  waits for {}", w.trim_start_matches("waiting for ")))
                     .unwrap_or_default(),
-                _ => String::new(),
+                _ => paused.map(|w| format!("  {w}")).unwrap_or_default(),
             };
-            let priority = match (*state, e.aged(now)) {
-                ("waiting", p) if p != e.priority => format!("  priority {p} (from {})", e.priority),
+            let exclusive = if e.exclusive { "  exclusive" } else { "" };
+            let priority = match (state, e.aged(now)) {
+                ("waiting", p) if p != e.priority => {
+                    format!("  priority {p} (from {})", e.priority)
+                }
                 _ if e.priority.is_normal() => String::new(),
                 _ => format!("  priority {}", e.priority),
             };
@@ -1363,7 +1543,8 @@ fn ls(
                 .map(|x| format!("  {x}"))
                 .unwrap_or_default();
             format!(
-                "{state}  {:<width$}  pid {:<6}  {:>5}  {}{limit}{priority}{lock}{reason}{expect}\n",
+                "{state:<7}  {:<width$}  pid {:<6}  {:>5}  {}\
+                 {limit}{exclusive}{priority}{lock}{reason}{expect}\n",
                 e.label,
                 e.pid,
                 age(now.saturating_sub(e.since)),
@@ -1409,6 +1590,8 @@ mod tests {
             worker: None,
             expect: None,
             priority: Priority::Normal,
+            exclusive: false,
+            ending: false,
         }
     }
 
@@ -1610,6 +1793,24 @@ mod tests {
     }
 
     #[test]
+    fn a_slot_being_rewritten_is_never_taken_for_a_dead_one() {
+        let (_d, q) = queue();
+        let mut t = q.enqueue(&entry(1, "job", 1)).unwrap();
+        let mut s = slot(q.try_claim(&mut t, &gate(1)).unwrap());
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                for _ in 0..3000 {
+                    let e = s.entry.clone();
+                    q.update(&mut s, e).unwrap();
+                }
+            });
+            while !writer.is_finished() {
+                assert_eq!(q.running().len(), 1);
+            }
+        });
+    }
+
+    #[test]
     fn a_live_pid_does_not_keep_an_unlocked_file() {
         let (_d, q) = queue();
         crash(
@@ -1776,6 +1977,68 @@ mod tests {
         slot(q.try_claim(&mut c, &unknown).unwrap());
     }
 
+    fn exclusive(pid: u32, label: &str) -> Entry {
+        Entry {
+            exclusive: true,
+            ..entry(pid, label, pid.into())
+        }
+    }
+
+    #[test]
+    fn an_exclusive_run_needs_no_slot_or_memory_and_holds_every_other_start_until_it_ends() {
+        let (_d, q) = queue();
+        let tight = || {
+            Some(Mem {
+                total: 16 << 30,
+                free_pct: 10,
+            })
+        };
+        let g = Gate {
+            min_free_gb: 2.0,
+            probe: &tight,
+            ..gate(1)
+        };
+        let mut a = q.enqueue(&entry(1, "a", 1)).unwrap();
+        let _a = slot(q.try_claim(&mut a, &g).unwrap());
+        let mut b = q.enqueue(&entry(2, "b", 2)).unwrap();
+        let mut game = q.enqueue(&exclusive(3, "game")).unwrap();
+        let game = slot(q.try_claim(&mut game, &g).unwrap());
+        let held = || {
+            Claim::Wait(Wait::Exclusive {
+                label: "game".into(),
+                pid: 3,
+            })
+        };
+        let mut second = q.enqueue(&exclusive(4, "second")).unwrap();
+        assert_eq!(q.try_claim(&mut b, &gate(8)).unwrap(), held());
+        assert_eq!(q.try_claim(&mut second, &gate(8)).unwrap(), held());
+        q.drop(game);
+        // The next exclusive run in line goes before one that has a slot free behind it.
+        let mut c = q.enqueue(&entry(5, "c", 5)).unwrap();
+        assert_eq!(
+            q.try_claim(&mut c, &gate(8)).unwrap(),
+            Claim::Wait(Wait::Ahead(2))
+        );
+        slot(q.try_claim(&mut second, &g).unwrap());
+    }
+
+    #[test]
+    fn an_exclusive_run_whose_reeve_is_gone_holds_nobody() {
+        let (_d, q) = queue();
+        let mut game = q.enqueue(&exclusive(1, "game")).unwrap();
+        let mut game = slot(q.try_claim(&mut game, &gate(2)).unwrap());
+        // Its command's group lives on, so its slot stays taken.
+        let e = Entry {
+            group: Some(unsafe { libc::getpgrp() } as u32),
+            ..game.entry.clone()
+        };
+        q.update(&mut game, e).unwrap();
+        crash(game);
+        let mut next = q.enqueue(&entry(2, "next", 2)).unwrap();
+        let _next = slot(q.try_claim(&mut next, &gate(2)).unwrap());
+        assert_eq!(labels(q.running()), ["game", "next"]);
+    }
+
     #[test]
     fn min_free_parses_gb_with_or_without_the_unit() {
         assert_eq!(parse_gb("2"), Ok(2.0));
@@ -1797,6 +2060,7 @@ mod tests {
             limit_ms: None,
             cwd: "/w".into(),
             priority: Priority::Normal,
+            exclusive: false,
         };
         let ended = Outcome {
             code: 101,
