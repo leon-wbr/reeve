@@ -2152,14 +2152,16 @@ mod tests {
             .enqueue(&with(2, "first", 3000, Priority::Normal))
             .unwrap();
         let _t2 = q.enqueue(&with(3, "urgent", 2000, Priority::High)).unwrap();
-        let _t3 = q
+        let mut second = q
             .enqueue(&with(4, "second", 1000, Priority::Normal))
             .unwrap();
         assert_eq!(labels(q.waiting()), ["urgent", "first", "second", "bench"]);
         assert_eq!(
-            q.try_claim(&mut low, &gate(1)).unwrap(),
-            Claim::Wait(Wait::Ahead(3))
+            q.try_claim(&mut second, &gate(1)).unwrap(),
+            Claim::Wait(Wait::Ahead(2))
         );
+        // Not expected short, the low one runs in its own lane, past them all.
+        let _lane = slot(q.try_claim(&mut low, &gate(1)).unwrap());
     }
 
     #[test]
