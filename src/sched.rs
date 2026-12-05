@@ -5,8 +5,8 @@
 //! A run is expected to be short when every one of its label's last few runs took at most
 //! [`SHORT_MS`]. Short runs may use the express slots, on top of the ordinary ones, so a
 //! one-minute check doesn't wait behind two half-hour e2e runs. The line itself stays first come,
-//! first served: a waiter passes one ahead of it only while that one can't start anyway, so a
-//! long run is never kept from a slot it could take, and no run starves.
+//! first served: a waiter passes one ahead of it only while that one can't start anyway, or into
+//! a free express slot, so a long run is never kept from a slot it could take, and no run starves.
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -175,7 +175,8 @@ impl std::fmt::Display for Priority {
 }
 
 /// How many runs may go at once: `slots` of any kind, and `express` more that only short runs
-/// may use.
+/// may use. Fewer than `express` short runs going always leaves room for another, even when more
+/// runs go than that adds up to (the live count was lowered, say).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Room {
     pub slots: usize,
@@ -183,22 +184,32 @@ pub struct Room {
 }
 
 impl Room {
+    fn express_free(&self, running: &[bool]) -> bool {
+        running.iter().filter(|s| **s).count() < self.express
+    }
+
     /// Whether a run that is short or not could start next to `running` (true for each running
     /// run that counts as short).
     pub fn fits(&self, short: bool, running: &[bool]) -> bool {
         let all = running.len();
         let long = running.iter().filter(|s| !**s).count();
+        let total = all < self.slots + self.express;
         if short {
-            all < self.slots + self.express
+            total || self.express_free(running)
         } else {
-            long < self.slots && all < self.slots + self.express
+            long < self.slots && total
         }
     }
 
     /// Whether the waiter `me` may start, given the waiters ahead of it in line and the runs
-    /// going.
+    /// going. A short one with a free express slot waits only for short ones ahead: starting it
+    /// takes no slot a long one could have.
     pub fn turn(&self, ahead: &[bool], me: bool, running: &[bool]) -> Turn {
-        if ahead.iter().any(|s| self.fits(*s, running)) {
+        let express = me && self.express_free(running);
+        if ahead
+            .iter()
+            .any(|&s| (s || !express) && self.fits(s, running))
+        {
             Turn::Ahead
         } else if self.fits(me, running) {
             Turn::Go
@@ -322,12 +333,25 @@ mod tests {
     }
 
     #[test]
-    fn a_short_waiter_passes_a_long_one_only_while_that_one_cannot_start() {
+    fn a_free_express_slot_stays_free_for_a_short_run_however_many_long_ones_run() {
+        // The live count was lowered, or older waiters started past it.
+        let over = [false; 5];
+        assert!(ROOM.fits(true, &over));
+        assert!(!ROOM.fits(false, &over));
+        assert!(!ROOM.fits(true, &[false, false, false, true]));
+    }
+
+    #[test]
+    fn long_waiters_never_hold_back_a_short_one_with_a_free_express_slot() {
         let two_long = [false, false];
         assert_eq!(ROOM.turn(&[false], true, &two_long), Turn::Go);
         assert_eq!(ROOM.turn(&[false], false, &two_long), Turn::Full);
-        // A slot free for the long one: it goes first, and the short one waits its turn.
-        assert_eq!(ROOM.turn(&[false], true, &[false]), Turn::Ahead);
+        // Even one that could start: the express slot isn't its to take.
+        assert_eq!(ROOM.turn(&[false], true, &[false]), Turn::Go);
+        // Short ones keep their order.
+        assert_eq!(ROOM.turn(&[false, true], true, &two_long), Turn::Ahead);
+        // With the express slot taken, it waits its turn behind one that could start.
+        assert_eq!(ROOM.turn(&[false], true, &[true]), Turn::Ahead);
         assert_eq!(ROOM.turn(&[], false, &[false]), Turn::Go);
     }
 

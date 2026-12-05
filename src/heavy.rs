@@ -1883,21 +1883,31 @@ mod tests {
     }
 
     #[test]
-    fn a_short_waiter_does_not_pass_one_that_could_start() {
+    fn a_short_waiter_gets_the_express_slot_when_runs_exceed_the_live_count() {
         let (_d, q) = queue();
         let g = Gate {
             express: 1,
-            ..gate(2)
+            ..gate(3)
         };
-        let mut first = q.enqueue(&expecting(1, "e2e", 1, 900_000)).unwrap();
-        let _first = slot(q.try_claim(&mut first, &g).unwrap());
-        let mut long = q.enqueue(&entry(2, "build", 2)).unwrap();
-        let mut quick = q.enqueue(&expecting(3, "fmt", 3, 5_000)).unwrap();
-        assert_eq!(
-            q.try_claim(&mut quick, &g).unwrap(),
-            Claim::Wait(Wait::Ahead(1))
-        );
-        slot(q.try_claim(&mut long, &g).unwrap());
+        let _running: Vec<Held> = (1..=3)
+            .map(|pid| {
+                let mut t = q
+                    .enqueue(&expecting(pid, "e2e", pid.into(), 900_000))
+                    .unwrap();
+                slot(q.try_claim(&mut t, &g).unwrap())
+            })
+            .collect();
+        set_slots(&q, Some("auto"), 1, 1, 1).unwrap();
+        let _aged = q
+            .enqueue(&with(4, "bench", sched::AGE_MS + 1000, Priority::Low))
+            .unwrap();
+        let mut quick = q
+            .enqueue(&Entry {
+                priority: Priority::Low,
+                ..expecting(5, "nice-test", now_ms(), 16_000)
+            })
+            .unwrap();
+        let _quick = slot(q.try_claim(&mut quick, &g).unwrap());
     }
 
     #[test]
