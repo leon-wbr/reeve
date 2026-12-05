@@ -33,6 +33,45 @@ pub fn doc(notes: &str, workers: &[(Worker, (State, bool))]) -> String {
     d
 }
 
+/// The session's `reeve heavy` jobs, as (state, label, job id), for the successor to follow.
+fn jobs_doc(jobs: &[(&str, String, Option<String>)]) -> String {
+    if jobs.is_empty() {
+        return String::new();
+    }
+    let mut d = "\n## Heavy jobs\n\n".to_string();
+    for (state, label, id) in jobs {
+        d += &match id {
+            Some(id) => format!("- {label}: {state}, `reeve heavy follow {id}`\n"),
+            None => format!("- {label}: {state}\n"),
+        };
+    }
+    d + "\nThey keep running without the previous session. Follow each, started in the background, \
+         instead of stopping or re-running it: stopping throws its work away, and the same command \
+         again in an unchanged tree only follows it.\n"
+}
+
+/// The heavy jobs the session handing off started: by its worker name, else by its directory.
+fn own_jobs(from: Option<&str>) -> Vec<(&'static str, String, Option<String>)> {
+    let q = crate::heavy::Queue::at(crate::heavy::Queue::default_root());
+    let here = std::env::current_dir()
+        .map(|d| d.display().to_string())
+        .ok();
+    let mine = |e: &crate::heavy::Entry| match from {
+        Some(f) => e.worker.as_deref() == Some(f),
+        None => Some(&e.cwd) == here.as_ref(),
+    };
+    let running = q.running().into_iter().map(|e| ("running", e));
+    let waiting = [q.waiting(), q.lock_waiting()]
+        .concat()
+        .into_iter()
+        .map(|e| ("waiting", e));
+    running
+        .chain(waiting)
+        .filter(|(_, e)| mine(e))
+        .map(|(s, e)| (s, e.label, e.job))
+        .collect()
+}
+
 pub fn successor_prompt(file: &Path) -> String {
     format!(
         "You take over from a previous session that handed off. Read {} and continue the work \
@@ -391,7 +430,7 @@ pub fn handoff(
     let all: Vec<_> = all.into_iter().zip(states).collect();
     let file = r.handoff_path(next);
     fs::create_dir_all(file.parent().expect("handoffs dir"))?;
-    fs::write(&file, doc(&notes, &all))?;
+    fs::write(&file, doc(&notes, &all) + &jobs_doc(&own_jobs(from)))?;
     let args: Vec<String> = args
         .iter()
         .cloned()
@@ -468,6 +507,21 @@ mod tests {
         assert!(d.contains("- fix-b: done, report at /st/reports/fix-b.md"));
         assert!(d.contains("reeve wait"));
         assert!(d.contains("reeve report"));
+    }
+
+    #[test]
+    fn the_handoff_lists_the_sessions_heavy_jobs_to_follow_not_stop() {
+        let d = jobs_doc(&[
+            ("running", "gate".into(), Some("17-42".into())),
+            ("waiting", "e2e".into(), None),
+        ]);
+        assert!(
+            d.contains("- gate: running, `reeve heavy follow 17-42`"),
+            "{d}"
+        );
+        assert!(d.contains("- e2e: waiting\n"), "{d}");
+        assert!(d.contains("instead of stopping"), "{d}");
+        assert_eq!(jobs_doc(&[]), "");
     }
 
     #[test]
