@@ -258,7 +258,7 @@ fn a_run_whose_label_was_quick_lately_takes_the_express_slot() {
     .unwrap();
     wait_for("the quick one to queue", || files(d.path(), "queue") == 2);
     let ls = stdout(&run(d.path(), &["ls"]));
-    assert!(ls.contains("short: its last 4 runs took at most"), "{ls}");
+    assert!(ls.contains("short: 3 in 4 of its last 4 runs"), "{ls}");
     stop(holder);
     assert!(finish(new, 10).status.success());
     assert!(finish(off, 10).status.success());

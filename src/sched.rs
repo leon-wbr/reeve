@@ -2,8 +2,8 @@
 //! reads or writes a file: the queue calls it under its lock, and `reeve-bench heavy-replay`
 //! calls it to replay the event log.
 //!
-//! A run is expected to be short when every one of its label's last few runs took at most
-//! [`SHORT_MS`]. Short runs may use the express slots, on top of the ordinary ones, so a
+//! A run is expected to be short when three in four of its label's last few runs took at most
+//! [`SHORT_MS`], so one hung or cold run doesn't make a label long. Short runs may use the express slots, on top of the ordinary ones, so a
 //! one-minute check doesn't wait behind two half-hour e2e runs. The line itself stays first come,
 //! first served: a waiter passes one ahead of it only while that one can't start anyway, or into
 //! a free express slot, so a long run is never kept from a slot it could take, and no run starves.
@@ -11,11 +11,11 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-/// Runs whose label's recent runs all took at most this long are short.
-pub const SHORT_MS: u64 = 60_000;
+/// Runs whose label's recent runs mostly took at most this long are short.
+pub const SHORT_MS: u64 = 3 * 60_000;
 /// A run counted as short that has run this long counts as long from then on, so a wrong guess
 /// holds an express slot only briefly.
-pub const OVERRUN_MS: u64 = 2 * SHORT_MS;
+pub const OVERRUN_MS: u64 = 5 * 60_000;
 /// How many of a label's last runs are looked at.
 const LABEL_RUNS: usize = 5;
 /// How many of the last runs sharing the label's last word are looked at, when the label itself
@@ -27,7 +27,7 @@ const MIN_RUNS: usize = 3;
 /// What a label's history says about how long its next run takes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Expect {
-    /// The longest of the runs looked at, in ms.
+    /// What three in four of the runs looked at took at most (their 75th percentile), in ms.
     pub ms: u64,
     /// How many runs were looked at.
     pub runs: usize,
@@ -48,12 +48,12 @@ impl std::fmt::Display for Expect {
             Some(w) => format!("the last {} `{w}` runs", self.runs),
             None => format!("its last {} runs", self.runs),
         };
-        let took = secs(self.ms);
-        if self.short() {
-            write!(f, "short: {whose} took at most {took}")
-        } else {
-            write!(f, "not short: one of {whose} took {took}")
-        }
+        let not = if self.short() { "" } else { "not " };
+        write!(
+            f,
+            "{not}short: 3 in 4 of {whose} took at most {}",
+            secs(self.ms)
+        )
     }
 }
 
@@ -98,7 +98,11 @@ impl History {
         let last = |runs: Option<&Vec<u64>>, n: usize| {
             let runs = runs?;
             let tail = &runs[runs.len().saturating_sub(n)..];
-            (tail.len() >= MIN_RUNS).then(|| (tail.iter().copied().max().unwrap_or(0), tail.len()))
+            (tail.len() >= MIN_RUNS).then(|| {
+                let mut sorted = tail.to_vec();
+                sorted.sort_unstable();
+                (sorted[(sorted.len() * 3).div_ceil(4) - 1], sorted.len())
+            })
         };
         if let Some((ms, runs)) = last(self.by_label.get(label), LABEL_RUNS) {
             return Some(Expect {
@@ -242,28 +246,57 @@ mod tests {
     }
 
     #[test]
-    fn a_label_whose_last_runs_were_all_quick_is_short() {
+    fn gates_and_checks_are_short_despite_an_outlier_and_sweeps_are_not() {
+        for (label, secs) in [
+            ("pr-gate", [92, 81, 2127, 74, 92]),
+            ("pr-check", [120, 10, 25, 605, 110]),
+            ("clippy", [87, 104, 9, 35, 12]),
+            ("e2e", [67, 45, 188, 66, 38]),
+            ("build", [63, 68, 51, 41, 6]),
+        ] {
+            let h = history(&secs.map(|s| (label, s * 1000)));
+            assert!(h.expect(label).unwrap().short(), "{label}");
+        }
+        for (label, mins) in [("sweep", [25, 1, 64, 7, 49]), ("det", [78, 33, 1, 37, 28])] {
+            let h = history(&mins.map(|m| (label, m * 60_000)));
+            assert!(!h.expect(label).unwrap().short(), "{label}");
+        }
+    }
+
+    #[test]
+    fn only_a_labels_last_five_runs_count_and_one_slow_one_is_forgiven() {
         let h = history(&[
-            ("fmt", 200_000),
+            ("fmt", 900_000),
             ("fmt", 5_000),
             ("fmt", 9_000),
-            ("fmt", 7_000),
+            ("fmt", 700_000),
             ("fmt", 8_000),
             ("fmt", 6_000),
         ]);
         let e = h.expect("fmt").unwrap();
-        // Only the last five count, so the slow run long ago doesn't.
         assert_eq!((e.ms, e.runs, e.word.as_deref()), (9_000, 5, None));
         assert!(e.short());
-        assert_eq!(e.to_string(), "short: its last 5 runs took at most 9s");
+        assert_eq!(
+            e.to_string(),
+            "short: 3 in 4 of its last 5 runs took at most 9s"
+        );
     }
 
     #[test]
-    fn one_slow_run_among_the_last_makes_a_label_not_short() {
-        let h = history(&[("e2e", 30_000), ("e2e", 900_000), ("e2e", 40_000)]);
+    fn two_slow_runs_among_the_last_five_make_a_label_not_short() {
+        let h = history(&[
+            ("e2e", 30_000),
+            ("e2e", 900_000),
+            ("e2e", 40_000),
+            ("e2e", 960_000),
+            ("e2e", 20_000),
+        ]);
         let e = h.expect("e2e").unwrap();
         assert!(!e.short());
-        assert_eq!(e.to_string(), "not short: one of its last 3 runs took 15m");
+        assert_eq!(
+            e.to_string(),
+            "not short: 3 in 4 of its last 5 runs took at most 15m"
+        );
     }
 
     #[test]
@@ -275,10 +308,10 @@ mod tests {
             ("new-gate", 1_000),
         ]);
         let e = h.expect("new-gate").unwrap();
-        assert_eq!((e.ms, e.runs, e.word.as_deref()), (30_000, 4, Some("gate")));
+        assert_eq!((e.ms, e.runs, e.word.as_deref()), (20_000, 4, Some("gate")));
         assert_eq!(
             e.to_string(),
-            "short: the last 4 `gate` runs took at most 30s"
+            "short: 3 in 4 of the last 4 `gate` runs took at most 20s"
         );
         assert_eq!(h.expect("lint"), None);
         assert_eq!(history(&[("x", 1), ("x", 1)]).expect("x"), None);

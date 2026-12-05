@@ -4,12 +4,13 @@
 //!
 //! In auto mode the count follows the machine. There is no daemon: the waiters that check under
 //! the queue's lock take turns sampling the load, at most every [`SAMPLE_MS`], and step the count
-//! by one. Up needs headroom (two cores idle, so one stays free for the terminal once the next run
-//! starts, a run queue shorter than the cores, and memory for one more run above the floor), and
-//! comes at most every [`UP_MS`], so a new run's load shows before the next step. Down comes on
-//! pressure (the CPU nearly all busy, or busy with much of it in the kernel, a run queue twice the
-//! cores, or memory below the floor), at most every [`DOWN_MS`], and drops to what is running at
-//! most, so nothing more starts. Between the two it holds. Nothing running is ever stopped.
+//! by one. Up needs headroom (two cores idle over the sample, so one stays free for the terminal
+//! once the next run starts, and memory for one more run above the floor), and comes at most every
+//! [`UP_MS`], so a new run's load shows before the next step. Down comes on pressure (the CPU
+//! nearly all busy, or busy with much of it in the kernel, or memory below the floor; with under
+//! two cores idle also a run queue twice the cores), at most every [`DOWN_MS`], and drops to what
+//! is running at most, so nothing more starts. Between the two it holds. Nothing running is ever
+//! stopped. The load average lags minutes behind a spike, so idle cores overrule it.
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -90,14 +91,14 @@ pub fn judge(prev: &Ticks, s: &Sample, floor_gb: f64) -> (Step, String) {
     if let Some(f) = s.free_gb {
         why += &format!(", {f:.1} GB free");
     }
-    let load = s.load1.unwrap_or(0.0);
+    let spare = idle_cores >= RESERVE_CORES + 1.0;
+    let queued = !spare && s.load1.is_some_and(|l| l > 2.0 * cores);
     let free = s.free_gb.unwrap_or(f64::INFINITY);
     let step = if all <= 0.0 {
         Step::Hold
-    } else if busy >= 0.95 || (busy >= 0.85 && sys >= 0.25) || load > 2.0 * cores || free < floor_gb
-    {
+    } else if busy >= 0.95 || (busy >= 0.85 && sys >= 0.25) || queued || free < floor_gb {
         Step::Down
-    } else if idle_cores >= RESERVE_CORES + 1.0 && load < cores && free >= floor_gb + RUN_GB {
+    } else if spare && free >= floor_gb + RUN_GB {
         Step::Up
     } else {
         Step::Hold
@@ -292,12 +293,15 @@ mod tests {
         );
         assert_eq!(step(at(880, 300, 9.0, 8.0)), Step::Down);
         assert_eq!(step(at(500, 50, 5.0, 1.5)), Step::Down);
-        assert_eq!(step(at(500, 50, 25.0, 8.0)), Step::Down);
+        // Idle cores overrule a load average that lags behind a spike.
+        assert_eq!(step(at(500, 50, 25.0, 8.0)), Step::Up);
+        assert_eq!(step(at(670, 50, 11.6, 8.0)), Step::Up);
+        // With under two cores idle, a run queue twice the cores is pressure.
+        assert_eq!(step(at(850, 50, 25.0, 8.0)), Step::Down);
         // Less than two cores idle: the reserve core would go to the next run.
         assert_eq!(step(at(850, 50, 8.0, 8.0)), Step::Hold);
         // Memory for the floor but not for one more run.
         assert_eq!(step(at(500, 50, 5.0, 3.0)), Step::Hold);
-        assert_eq!(step(at(500, 50, 11.0, 8.0)), Step::Hold);
         // No time passed between samples: nothing to judge.
         assert_eq!(
             step(Sample {
@@ -350,6 +354,14 @@ mod tests {
         let t = l.auto.as_ref().unwrap().ticks.unwrap();
         l.tick(&|| after(t, 300, 3.0), 2.0, 4, 1, 6 * UP_MS);
         assert_eq!(l.slots, 4, "never past max");
+    }
+
+    #[test]
+    fn auto_steps_up_on_idle_cores_while_the_load_average_is_still_high() {
+        // 5 Dec 2026: held at 2 slots for many minutes with 4 runs waiting.
+        let mut l = live(2);
+        l.tick(&|| after(START, 670, 11.6), 2.0, 2, 4, UP_MS);
+        assert_eq!(l.slots, 3, "{}", l.describe());
     }
 
     #[test]

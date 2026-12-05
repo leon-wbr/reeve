@@ -694,8 +694,8 @@ pub struct Args {
         value_parser = parse_gb
     )]
     min_free: f64,
-    /// Slots on top of --slots for runs expected to be short: each of the label's last few runs
-    /// took under a minute. 0 turns them off
+    /// Slots on top of --slots for runs expected to be short: three in four of the label's last
+    /// few runs took at most 3 minutes. 0 turns them off
     #[arg(long, value_name = "N", env = "REEVE_HEAVY_EXPRESS", default_value_t = DEFAULT_EXPRESS)]
     express: usize,
     /// Run only while no other `reeve heavy` holds KEY, on any agent on this machine. For a
@@ -2277,7 +2277,7 @@ mod tests {
             out.lines()
                 .next()
                 .unwrap()
-                .ends_with("short: its last 5 runs took at most 5s"),
+                .ends_with("short: 3 in 4 of its last 5 runs took at most 5s"),
             "{out}"
         );
         let last = out.lines().last().unwrap();
