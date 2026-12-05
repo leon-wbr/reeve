@@ -223,6 +223,29 @@ impl Room {
     }
 }
 
+/// Long runs nobody waits on run in a lane of their own, this many at a time, beside the slots:
+/// a sweep held a slot for hours while one-minute checks queued behind it. They run niced and still
+/// need the free memory, so the lane costs the others little.
+pub const LOW_LANE: usize = 1;
+
+/// Whether a run goes in the low lane: `--priority low` and not short (by its expectation, or
+/// overrun). Its original priority counts, not the one it has aged to.
+pub fn low_lane(priority: Priority, short: bool) -> bool {
+    priority == Priority::Low && !short
+}
+
+/// [`Room::turn`] for a waiter in the low lane, given how many in the lane are ahead of it and
+/// running; nobody outside the lane counts.
+pub fn lane_turn(ahead: usize, running: usize) -> Turn {
+    if running >= LOW_LANE {
+        Turn::Full
+    } else if ahead > 0 {
+        Turn::Ahead
+    } else {
+        Turn::Go
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Turn {
     /// It may start.
@@ -415,6 +438,16 @@ mod tests {
         assert_eq!(Low.aged(2 * AGE_MS), High);
         assert_eq!(Normal.aged(AGE_MS), High);
         assert_eq!(High.aged(10 * AGE_MS), High);
+    }
+
+    #[test]
+    fn long_low_priority_runs_wait_only_for_each_other_in_their_lane() {
+        assert!(low_lane(Priority::Low, false));
+        assert!(!low_lane(Priority::Low, true));
+        assert!(!low_lane(Priority::Normal, false));
+        assert_eq!(lane_turn(0, 0), Turn::Go);
+        assert_eq!(lane_turn(1, 0), Turn::Ahead);
+        assert_eq!(lane_turn(0, LOW_LANE), Turn::Full);
     }
 
     #[test]

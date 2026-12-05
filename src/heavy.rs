@@ -108,6 +108,8 @@ pub enum Wait {
     Memory { free: f64, floor: f64 },
     /// This exclusive run is going, and nothing starts until it ends.
     Exclusive { label: String, pid: u32 },
+    /// A long low-priority run whose lane is full; see [`sched::LOW_LANE`].
+    Lane { running: usize },
 }
 
 impl Wait {
@@ -118,6 +120,7 @@ impl Wait {
             Wait::Slots { ahead, running } => (1, ahead, running),
             Wait::Memory { .. } => (2, 0, 0),
             Wait::Exclusive { pid, .. } => (3, pid as usize, 0),
+            Wait::Lane { running } => (4, running, 0),
         }
     }
 }
@@ -137,6 +140,11 @@ impl std::fmt::Display for Wait {
             Wait::Exclusive { ref label, pid } => {
                 write!(f, "waiting for exclusive run {label} (pid {pid}) to end")
             }
+            Wait::Lane { running } => write!(
+                f,
+                "waiting for the low-priority lane: {running} of {} taken",
+                sched::LOW_LANE
+            ),
         }
     }
 }
@@ -451,13 +459,34 @@ impl Queue {
     /// Why `e`, with `ahead` of it in line, can't start for lack of a slot or memory.
     fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate, slots: usize) -> Option<Wait> {
         let now = now_ms();
-        let running: Vec<bool> = self.running().iter().map(|r| r.short(true, now)).collect();
-        let short: Vec<bool> = ahead.iter().map(|w| w.short(false, now)).collect();
-        let room = Room {
-            slots,
-            express: gate.express,
+        let running = self.running();
+        let lane = |e: &Entry, going| sched::low_lane(e.priority, e.short(going, now));
+        let (lane_running, others): (Vec<&Entry>, Vec<&Entry>) =
+            running.iter().partition(|r| lane(r, true));
+        let turn = if lane(e, false) {
+            let lane_ahead = ahead.iter().filter(|w| lane(w, false)).count();
+            match sched::lane_turn(lane_ahead, lane_running.len()) {
+                Turn::Full => {
+                    return Some(Wait::Lane {
+                        running: lane_running.len(),
+                    });
+                }
+                t => t,
+            }
+        } else {
+            let others: Vec<bool> = others.iter().map(|r| r.short(true, now)).collect();
+            let short: Vec<bool> = ahead
+                .iter()
+                .filter(|w| !lane(w, false))
+                .map(|w| w.short(false, now))
+                .collect();
+            let room = Room {
+                slots,
+                express: gate.express,
+            };
+            room.turn(&short, e.short(false, now), &others)
         };
-        match room.turn(&short, e.short(false, now), &running) {
+        match turn {
             Turn::Ahead => return Some(Wait::Ahead(ahead.len())),
             Turn::Full => {
                 return Some(Wait::Slots {
@@ -525,6 +554,20 @@ impl Queue {
             .collect();
         v.sort_by_key(|(_, _, o)| o.finished);
         v
+    }
+
+    /// The newest job that still waits or runs and is `job`'s [`Job::twin`].
+    fn live_twin(&self, job: &Job) -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> = fs::read_dir(self.jobs_dir())
+            .ok()?
+            .filter_map(|d| Some(d.ok()?.path()))
+            .collect();
+        dirs.sort();
+        dirs.into_iter().rev().find(|d| {
+            !d.join("result.json").exists()
+                && read_json::<Job>(&d.join("job.json")).is_some_and(|j| j.twin(job))
+                && runner_alive(d)
+        })
     }
 
     /// Removes jobs that ended, or whose runner is gone, more than a day ago.
@@ -833,6 +876,54 @@ struct Job {
     priority: Priority,
     #[serde(default)]
     exclusive: bool,
+    /// The working tree's state when it was submitted (see [`tree`]); missing outside git.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tree: Option<String>,
+}
+
+impl Job {
+    /// The same command, with the same label, in the same unchanged tree: its run would show
+    /// nothing a new one wouldn't.
+    fn twin(&self, other: &Job) -> bool {
+        self.tree.is_some()
+            && (&self.cmd, &self.label, &self.cwd, &self.tree)
+                == (&other.cmd, &other.label, &other.cwd, &other.tree)
+    }
+}
+
+/// HEAD, what `git status` lists and when each listed path last changed, hashed: any commit, edit,
+/// new or removed file changes it. None outside a git repository.
+fn tree(cwd: &str) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let o = Command::new("git")
+        .args(["status", "--porcelain=v2", "--branch", "-z"])
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    o.stdout.hash(&mut h);
+    for rec in o.stdout.split(|&b| b == 0) {
+        // The path is the last field: after 8 spaces for a changed entry, 9 for a rename, 10 for
+        // a conflict, 1 for an untracked one.
+        let fields = match rec.first() {
+            Some(b'1') => 9,
+            Some(b'2') => 10,
+            Some(b'u') => 11,
+            Some(b'?') => 2,
+            _ => continue,
+        };
+        if let Some(path) = rec.splitn(fields, |&b| b == b' ').nth(fields - 1) {
+            let path = Path::new(cwd).join(String::from_utf8_lossy(path).as_ref());
+            fs::symlink_metadata(path)
+                .ok()
+                .map(|m| (m.mtime(), m.mtime_nsec()))
+                .hash(&mut h);
+        }
+    }
+    Some(format!("{:016x}", h.finish()))
 }
 
 /// How a detached job ended, in `jobs/ID/result.json`.
@@ -903,14 +994,28 @@ pub fn main(
             return follow(&q.jobs_dir().join(&id), None, None);
         }
         Some(Sub::Stop { pid }) => {
-            let all = [q.running(), q.waiting(), q.lock_waiting()].concat();
+            let running = q.running();
+            let all = [running.clone(), q.waiting(), q.lock_waiting()].concat();
             let Some(e) = all.iter().find(|e| e.pid == pid) else {
                 return Err(io::Error::other(format!(
                     "no heavy run or waiter with pid {pid}; see `reeve heavy ls`"
                 )));
             };
             unsafe { libc::kill(pid as i32, libc::SIGTERM) };
-            println!("stopping {} (pid {pid})", e.label);
+            ev.label = Some(e.label.clone());
+            ev.worker = worker();
+            let what = if running.contains(e) {
+                format!(
+                    "{} of its run is lost",
+                    age(now_ms().saturating_sub(e.since))
+                )
+            } else {
+                "its place in the queue is lost".into()
+            };
+            let instead = e.job.as_ref().map_or_else(String::new, |id| {
+                format!("; to wait for a job instead of stopping it, `reeve heavy follow {id}`")
+            });
+            println!("stopping {} (pid {pid}): {what}{instead}", e.label);
             return Ok(0);
         }
         Some(Sub::Slots { value, min, max }) => {
@@ -1004,12 +1109,21 @@ pub fn main(
         express: args.express,
         min_free_gb: args.min_free,
         limit_ms: args.timeout.map(|l| l.as_millis() as u64),
+        tree: tree(&cwd()),
         cwd: cwd(),
         priority: args.priority,
         exclusive: args.exclusive,
     };
     // The runner logs the run's event, whether or not anyone still follows it.
     ev.skip = true;
+    if let Some(dir) = q.live_twin(&job) {
+        let id = dir.file_name().unwrap_or_default().to_string_lossy();
+        eprintln!(
+            "reeve heavy: job {id} runs this command in this unchanged tree already; following it \
+             instead of starting another (`reeve heavy stop PID` first to start afresh)"
+        );
+        return follow(&dir, Some(&job), None);
+    }
     let (dir, watch) = submit(&q, &job)?;
     follow(&dir, Some(&job), Some(watch))
 }
@@ -2237,6 +2351,7 @@ mod tests {
             cwd: "/w".into(),
             priority: Priority::Normal,
             exclusive: false,
+            tree: None,
         };
         let ended = Outcome {
             code: 101,

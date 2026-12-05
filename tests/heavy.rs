@@ -325,12 +325,20 @@ fn stop_kills_the_command_group_and_frees_the_slot() {
         .unwrap();
     let pid = background_pid(d.path());
     let runner = pid_of(d.path(), "job");
+    let o = run(d.path(), &["stop", &runner.to_string()]);
+    assert!(o.status.success());
+    let said = stdout(&o);
     assert!(
-        run(d.path(), &["stop", &runner.to_string()])
-            .status
-            .success()
+        said.contains("is lost") && said.contains("reeve heavy follow"),
+        "{said}"
     );
     assert_eq!(finish(c, 5).status.code(), Some(143));
+    let ev = events(d.path());
+    assert!(
+        ev.iter()
+            .any(|e| e["command"] == "heavy stop" && e["label"] == "job"),
+        "{ev:?}"
+    );
     wait_for("the command to die", || !alive(pid));
     assert_eq!(files(d.path(), "slots"), 0);
 }
@@ -462,6 +470,108 @@ fn a_waiter_whose_caller_is_killed_keeps_its_place_runs_and_is_reported() {
             .any(|m| m.contains(r#""to":"w1""#) && m.contains("exit 3") && m.contains(id)),
         "{inbox:?}"
     );
+}
+
+/// What a successor after a handoff, or an agent whose background task was reaped, does: run the
+/// same command again.
+#[test]
+fn the_same_command_in_an_unchanged_tree_follows_the_live_job_instead_of_starting_another() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path();
+    let repo = state.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (runs, go) = (state.join("runs"), state.join("go"));
+    let script = format!(
+        "echo run >> {}; while [ ! -e {} ]; do sleep 0.05; done; echo built; exit 5",
+        runs.display(),
+        go.display()
+    );
+    let start = || {
+        heavy(
+            state,
+            &["--slots", "2", "--label", "gate", "--", "sh", "-c", &script],
+        )
+        .current_dir(&repo)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+    };
+    let lines = || std::fs::read_to_string(&runs).map_or(0, |s| s.lines().count());
+    let mut first = start();
+    wait_for("the job to run", || lines() == 1);
+    unsafe { libc::kill(first.id() as i32, libc::SIGKILL) };
+    first.wait().unwrap();
+    let again = start();
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(lines(), 1, "a second run started");
+    // Once the tree changed, the same command is a new run.
+    std::fs::write(repo.join("edit.txt"), "x").unwrap();
+    let changed = start();
+    wait_for("the run after the change", || lines() == 2);
+    std::fs::write(&go, "").unwrap();
+    let o = finish(again, 10);
+    assert_eq!(o.status.code(), Some(5));
+    assert_eq!(stdout(&o), "built\n");
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("following it"), "{err}");
+    assert_eq!(finish(changed, 10).status.code(), Some(5));
+    assert_eq!(lines(), 2);
+}
+
+/// Three runs of `label` that took an hour each, so its history says it is long.
+fn long_history(state: &Path, label: &str) {
+    let line = serde_json::json!({"ts": 1, "version": "0", "command": "heavy", "label": label,
+        "ms": 0, "heavy_run_ms": 3_600_000, "actor": "agent"});
+    std::fs::write(
+        state.join("events.jsonl"),
+        format!("{line}\n{line}\n{line}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_long_low_priority_run_leaves_the_slots_to_the_others_and_takes_a_lane_of_its_own() {
+    let d = tempfile::tempdir().unwrap();
+    let state = d.path();
+    long_history(state, "sweep");
+    let started = state.join("sweep.started");
+    let only = ["--slots", "1", "--express", "0", "--min-free", "0"];
+    let sweep = heavy(state, &only)
+        .args(["--priority", "low", "--label", "sweep", "--", "sh", "-c"])
+        .arg(format!("touch {}; sleep 30", started.display()))
+        .spawn()
+        .unwrap();
+    wait_for("the sweep to start", || started.exists());
+    let check = heavy(state, &only)
+        .args(["--label", "check", "--", "true"])
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let o = finish(check, 5);
+    assert!(o.status.success());
+    assert!(
+        o.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let second = heavy(state, &only)
+        .args(["--priority", "low", "--label", "sweep", "--", "true"])
+        .spawn()
+        .unwrap();
+    wait_for("the second sweep to queue", || files(state, "queue") == 1);
+    let ls = stdout(&run(state, &["ls"]));
+    assert!(ls.contains("low-priority lane"), "{ls}");
+    stop(sweep);
+    assert!(finish(second, 10).status.success());
 }
 
 #[test]
@@ -608,8 +718,9 @@ fn runs_on_the_same_lock_key_never_overlap() {
         "mkdir {0} || exit 99; sleep 0.2; rmdir {0}",
         inside.display()
     );
+    // Each its own command: the same one again would follow the first instead of running.
     let children: Vec<Child> = (0..5)
-        .map(|_| locked(d.path(), "shared-db", &script))
+        .map(|i| locked(d.path(), "shared-db", &format!("{script} # {i}")))
         .collect();
     for c in children {
         assert_eq!(finish(c, 20).status.code(), Some(0));
