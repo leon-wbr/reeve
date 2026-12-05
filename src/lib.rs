@@ -17,6 +17,7 @@ mod run;
 mod sandbox;
 pub mod sched;
 pub mod setup;
+mod slots;
 mod ssh;
 mod stats;
 mod update;

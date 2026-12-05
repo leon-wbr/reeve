@@ -1069,3 +1069,47 @@ fn stopping_a_paused_run_lets_it_end_while_the_exclusive_run_goes_on() {
     release(d.path());
     assert!(finish(game, 10).status.success());
 }
+
+#[test]
+fn raising_the_live_slot_count_starts_a_queued_waiter_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let holder = hold(d.path(), "holder");
+    let waiter = heavy(
+        d.path(),
+        &["--slots", "1", "--label", "next", "--", "echo", "ran"],
+    )
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
+    wait_for("the waiter to queue", || files(d.path(), "queue") == 1);
+    let set = run(d.path(), &["slots", "2"]);
+    assert!(set.status.success(), "{set:?}");
+    let out = stdout(&set);
+    assert!(out.starts_with("slots: 2 (live"), "{out}");
+    let o = finish(waiter, 5);
+    assert_eq!(stdout(&o), "ran\n");
+    let shown = stdout(&run(d.path(), &["slots"]));
+    assert!(
+        shown.starts_with("slots: 2 (live") && shown.contains("holder"),
+        "{shown}"
+    );
+    let cleared = stdout(&run(d.path(), &["slots", "clear"]));
+    assert!(
+        cleared.starts_with("slots: ") && !cleared.contains("live"),
+        "{cleared}"
+    );
+    stop(holder);
+}
+
+#[test]
+fn a_low_priority_command_runs_ten_nicer_than_its_runner() {
+    let d = tempfile::tempdir().unwrap();
+    let script = "echo $(ps -o nice= -p $$) $(ps -o nice= -p $PPID)";
+    let o = run(d.path(), &["--priority", "low", "--", "sh", "-c", script]);
+    let n: Vec<i32> = stdout(&o)
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    assert_eq!(n[0], (n[1] + 10).min(19), "{n:?}");
+}

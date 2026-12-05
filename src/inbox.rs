@@ -10,7 +10,7 @@ use crate::workers::Registry;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::io::{self, Read};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A `send` that tries the remote right away gives up sooner than a sync does.
 const SEND_LIMIT: Duration = Duration::from_secs(15);
@@ -255,21 +255,58 @@ pub fn start_hint(name: &str, kind: crate::workers::Kind) -> String {
     }
 }
 
-/// How often `follow` looks.
+/// How often `follow` checks whether anything it reads changed.
 const FOLLOW_EVERY: Duration = Duration::from_secs(1);
+/// `follow` looks this often even when nothing seems to have changed: a report rewritten in
+/// place, or a message that expired.
+const LOOK_ANYWAY: Duration = Duration::from_secs(30);
+
+/// When each path last changed; a missing one is None.
+fn stamp(paths: &[std::path::PathBuf]) -> Vec<Option<std::time::SystemTime>> {
+    paths
+        .iter()
+        .map(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok())
+        .collect()
+}
+
+/// Whether `follow` reads the inbox and registry now: after a change, until a report written
+/// then has settled long enough to be pushed, or when it hasn't looked for a while.
+fn look_now(changed: bool, since_change: Duration, since_look: Duration) -> bool {
+    changed || since_change <= crate::push::SETTLE + FOLLOW_EVERY || since_look >= LOOK_ANYWAY
+}
 
 /// `reeve inbox --follow`: prints a line per new message for any of `names` and marks it
 /// delivered. Each look first pushes the reports that are due (see `push`), so a worker's report
-/// reaches a following parent even when nothing else runs. Never exits on its own; `rounds`
-/// stops it, for tests.
+/// reaches a following parent even when nothing else runs. Reading the inbox and the registry
+/// costs more than a second's worth of idle time once they hold thousands of entries, so it
+/// looks only once the inbox dir, the registry or the reports dir changed (see [`look_now`]).
+/// Never exits on its own; `rounds` stops it, for tests.
 pub fn follow(names: &[String], rounds: Option<u32>) -> io::Result<i32> {
     let store = Store::open()?;
+    let mut watched = vec![store.inbox()];
+    if let Ok(dir) = Registry::default_dir() {
+        watched.extend(Registry::at(dir).watched());
+    }
     let mut done = 0;
+    let (mut last, mut changed_at, mut looked_at) = (None, Instant::now(), None::<Instant>);
     loop {
-        crate::push::quietly();
-        for name in names {
-            for m in claim(&store, name, msg::now_secs()) {
-                println!("{}", line(&m));
+        let now = stamp(&watched);
+        let changed = last.as_ref() != Some(&now);
+        if changed {
+            changed_at = Instant::now();
+        }
+        last = Some(now);
+        if look_now(
+            changed,
+            changed_at.elapsed(),
+            looked_at.map_or(LOOK_ANYWAY, |t| t.elapsed()),
+        ) {
+            looked_at = Some(Instant::now());
+            crate::push::quietly();
+            for name in names {
+                for m in claim(&store, name, msg::now_secs()) {
+                    println!("{}", line(&m));
+                }
             }
         }
         done += 1;
@@ -326,6 +363,7 @@ pub fn done(id: &str) -> io::Result<i32> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     fn a_claim_that_differs_from_the_box_is_shown_as_one() {
@@ -394,6 +432,27 @@ mod tests {
             c.contains("do this\nthen") && c.matches("a message for you").count() == 2,
             "{c}"
         );
+    }
+
+    #[test]
+    fn follow_looks_only_after_a_change_while_a_report_settles_or_now_and_then() {
+        let s = Duration::from_secs;
+        assert!(!look_now(false, s(60), s(1)));
+        assert!(look_now(true, s(0), s(1)));
+        assert!(look_now(false, crate::push::SETTLE, s(1)));
+        assert!(!look_now(false, crate::push::SETTLE + s(2), s(1)));
+        assert!(look_now(false, s(60), LOOK_ANYWAY));
+    }
+
+    #[test]
+    fn a_stamp_changes_when_a_message_lands_in_a_watched_dir() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = [d.path().join("inbox"), d.path().join("missing")];
+        fs::create_dir(&paths[0]).unwrap();
+        let before = stamp(&paths);
+        assert_eq!(before, stamp(&paths));
+        fs::write(paths[0].join("m.json"), "{}").unwrap();
+        assert_ne!(before, stamp(&paths));
     }
 
     #[test]

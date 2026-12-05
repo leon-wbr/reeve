@@ -310,6 +310,11 @@ impl Registry {
         self.dir.join("workers.json")
     }
 
+    /// What changes when a worker is added or updated, or writes its report.
+    pub fn watched(&self) -> [PathBuf; 2] {
+        [self.file(), self.dir.join("reports")]
+    }
+
     pub fn all(&self) -> io::Result<Vec<Worker>> {
         match fs::read_to_string(self.file()) {
             Ok(s) => serde_json::from_str(&s).map_err(io::Error::other),

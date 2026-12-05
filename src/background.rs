@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 
 /// Whether a shell command starts with `reeve heavy`, after any `VAR=value` assignments and with
-/// reeve named by any path. `reeve heavy ls` and `stop` are quick and stay in the foreground.
+/// reeve named by any path. `reeve heavy ls`, `stop` and `slots` are quick and stay in the foreground.
 pub fn starts_heavy(command: &str) -> bool {
     let mut words = command
         .split_whitespace()
@@ -16,7 +16,10 @@ pub fn starts_heavy(command: &str) -> bool {
         .is_some_and(|w| w.rsplit('/').next() == Some("reeve"));
     reeve
         && words.next() == Some("heavy")
-        && !matches!(words.next(), Some("ls" | "stop" | "--help" | "-h"))
+        && !matches!(
+            words.next(),
+            Some("ls" | "stop" | "slots" | "--help" | "-h")
+        )
 }
 
 fn is_name(k: &str) -> bool {
@@ -74,6 +77,7 @@ mod tests {
         for c in [
             "reeve heavy ls",
             "reeve heavy stop 123",
+            "reeve heavy slots auto",
             "reeve heavy --help",
             "reeve ls",
             "reeve",
