@@ -11,6 +11,7 @@
 use crate::events::Event;
 use crate::mem::{self, Mem};
 use crate::sched::{self, Expect, History, Priority, Room, Turn};
+use crate::slots;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -24,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Set in the command's environment; a nested `reeve heavy` sees it and runs straight away.
 pub const ENV: &str = "REEVE_HEAVY";
 const POLL: Duration = Duration::from_millis(250);
+/// How much nicer a `--priority low` command runs than the others.
+const LOW_NICE: libc::c_int = 10;
 /// How long a command may take to stop after a forwarded signal before it is killed.
 const GRACE: Duration = Duration::from_secs(5);
 const BACKGROUND_HINT: &str = " (agents: start reeve heavy in the background and keep working; \
@@ -152,6 +155,8 @@ pub struct Gate<'a> {
     /// GB that must stay free once one heavy run is going; 0 turns the check off.
     pub min_free_gb: f64,
     pub probe: &'a dyn Fn() -> Option<Mem>,
+    /// The load, for the live slot count's auto mode.
+    pub load: &'a dyn Fn() -> slots::Sample,
 }
 
 impl std::fmt::Debug for Held {
@@ -414,7 +419,8 @@ impl Queue {
             return Ok(Claim::Wait(Wait::Ahead(at)));
         }
         if !e.exclusive
-            && let Some(wait) = self.no_room(&e, &waiting[..at], gate)
+            && let Some(wait) =
+                self.no_room(&e, &waiting[..at], gate, self.slots(gate, waiting.len()))
         {
             return Ok(Claim::Wait(wait));
         }
@@ -429,13 +435,26 @@ impl Queue {
         Ok(Claim::Slot(Box::new(slot)))
     }
 
+    /// The slot count: the live one if set (stepped first in auto mode), else the waiter's own.
+    /// Called under the queue's lock, so waiters take turns stepping it.
+    fn slots(&self, gate: &Gate, waiting: usize) -> usize {
+        let Some(mut live) = slots::read(&self.root) else {
+            return gate.slots;
+        };
+        let running = self.running().len();
+        if live.tick(gate.load, gate.min_free_gb, running, waiting, now_ms()) {
+            let _ = slots::write(&self.root, &live);
+        }
+        live.slots
+    }
+
     /// Why `e`, with `ahead` of it in line, can't start for lack of a slot or memory.
-    fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate) -> Option<Wait> {
+    fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate, slots: usize) -> Option<Wait> {
         let now = now_ms();
         let running: Vec<bool> = self.running().iter().map(|r| r.short(true, now)).collect();
         let short: Vec<bool> = ahead.iter().map(|w| w.short(false, now)).collect();
         let room = Room {
-            slots: gate.slots,
+            slots,
             express: gate.express,
         };
         match room.turn(&short, e.short(false, now), &running) {
@@ -777,6 +796,18 @@ enum Sub {
     },
     /// Stop a run or take a waiter out of the queue, by the pid `reeve heavy ls` shows
     Stop { pid: u32 },
+    /// Show or set the live slot count, which every waiter reads on each check and which wins
+    /// over --slots and REEVE_HEAVY_SLOTS: N, `auto` (follow the load) or `clear`
+    Slots {
+        /// N, `auto` or `clear`; without it, shows the count and who runs and waits
+        value: Option<String>,
+        /// Fewest slots auto mode goes down to
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        min: u32,
+        /// Most slots auto mode goes up to [default: half the cores]
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        max: Option<u32>,
+    },
     /// The detached runner a caller starts; not for direct use
     #[command(name = "__run", hide = true)]
     Runner { dir: PathBuf },
@@ -882,6 +913,40 @@ pub fn main(
             println!("stopping {} (pid {pid})", e.label);
             return Ok(0);
         }
+        Some(Sub::Slots { value, min, max }) => {
+            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+            let fallback = args
+                .slots
+                .map_or_else(|| default_slots(cores), |n| n as usize);
+            let max = max.map_or((cores / 2).max(min as usize), |m| m as usize);
+            set_slots(&q, value.as_deref(), fallback, min as usize, max)?;
+            let source = match args.slots {
+                Some(_) => "--slots or REEVE_HEAVY_SLOTS",
+                None => "a quarter of the cores",
+            };
+            match slots::read(&q.root) {
+                Some(live) => println!("{}", live.describe()),
+                None => println!(
+                    "slots: {fallback} ({source}; each waiter keeps the count it started with \
+                     until one is set with `reeve heavy slots N|auto`)"
+                ),
+            }
+            let now = now_ms();
+            let why = |pid| q.why(pid);
+            print!(
+                "{}",
+                ls(
+                    &q.running(),
+                    &q.waiting(),
+                    &q.lock_waiting(),
+                    &why,
+                    &[],
+                    &q.jobs_dir(),
+                    now
+                )
+            );
+            return Ok(0);
+        }
         Some(Sub::Runner { dir }) => {
             ev.skip = true;
             return runner(&q, &dir, worker);
@@ -920,6 +985,7 @@ pub fn main(
         express: args.express,
         min_free_gb: args.min_free,
         probe: &mem::probe,
+        load: &slots::sample,
     };
     if interactive {
         let me = Entry {
@@ -946,6 +1012,42 @@ pub fn main(
     ev.skip = true;
     let (dir, watch) = submit(&q, &job)?;
     follow(&dir, Some(&job), Some(watch))
+}
+
+/// Sets the live slot count: a number, `auto` between `min` and `max` starting from `fallback`,
+/// or `clear` to drop it. Nothing given leaves it as it is.
+fn set_slots(
+    q: &Queue,
+    value: Option<&str>,
+    fallback: usize,
+    min: usize,
+    max: usize,
+) -> io::Result<()> {
+    let Some(v) = value else { return Ok(()) };
+    let _lock = q.lock()?;
+    let current = slots::read(&q.root).map_or(fallback, |l| l.slots);
+    match v {
+        "clear" => match fs::remove_file(slots::path(&q.root)) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        },
+        "auto" if min > max => Err(io::Error::other(format!(
+            "--min {min} is above --max {max}"
+        ))),
+        "auto" => slots::write(&q.root, &slots::Live::auto(current, min, max, now_ms())),
+        n => match n.parse::<usize>() {
+            Ok(n) if n >= 1 => slots::write(
+                &q.root,
+                &slots::Live {
+                    slots: n,
+                    auto: None,
+                },
+            ),
+            _ => Err(io::Error::other(format!(
+                "`{n}` is not a slot count: give a number of at least 1, `auto` or `clear`"
+            ))),
+        },
+    }
 }
 
 fn msg_safe(id: &str) -> bool {
@@ -1051,6 +1153,7 @@ fn runner(q: &Queue, dir: &Path, worker: impl FnOnce() -> Option<String>) -> io:
         express: job.express,
         min_free_gb: job.min_free_gb,
         probe: &mem::probe,
+        load: &slots::sample,
     };
     // Looked up before the run, in this detached runner, so the caller never waits on it and
     // `reeve watch` can tell the worker waits on its own job.
@@ -1320,6 +1423,15 @@ fn run(
         c.process_group(0);
         if let Some(key) = &key {
             key.inherit();
+        }
+        // A run nobody waits on yields the CPU to the others and to the terminal.
+        if slot.entry.priority == Priority::Low {
+            unsafe {
+                c.pre_exec(|| {
+                    libc::nice(LOW_NICE);
+                    Ok(())
+                });
+            }
         }
     }
     let mut child = match c.spawn() {
@@ -1617,12 +1729,22 @@ mod tests {
         (d, q)
     }
 
+    fn idle() -> slots::Sample {
+        slots::Sample {
+            ticks: Some([0, 0, 0, 1000]),
+            load1: Some(0.0),
+            cores: 10,
+            free_gb: Some(16.0),
+        }
+    }
+
     fn gate(slots: usize) -> Gate<'static> {
         Gate {
             slots,
             express: 0,
             min_free_gb: 0.0,
             probe: &|| None,
+            load: &idle,
         }
     }
 
@@ -1661,6 +1783,48 @@ mod tests {
         assert_eq!(labels(q.running()), ["build"]);
         q.drop(s);
         assert!(q.running().is_empty());
+    }
+
+    #[test]
+    fn a_live_slot_count_wins_over_the_waiters_own_and_takes_effect_on_its_next_check() {
+        let (_d, q) = queue();
+        let mut holder = q.enqueue(&entry(1, "holder", 1)).unwrap();
+        let _held = slot(q.try_claim(&mut holder, &gate(1)).unwrap());
+        let mut t = q.enqueue(&entry(2, "next", 2)).unwrap();
+        assert!(matches!(
+            q.try_claim(&mut t, &gate(1)).unwrap(),
+            Claim::Wait(_)
+        ));
+        set_slots(&q, Some("2"), 1, 1, 4).unwrap();
+        let _next = slot(q.try_claim(&mut t, &gate(1)).unwrap());
+        // Lowered below what runs: nothing is stopped, and nothing more starts.
+        set_slots(&q, Some("1"), 1, 1, 4).unwrap();
+        assert_eq!(q.running().len(), 2);
+        let mut u = q.enqueue(&entry(3, "third", 3)).unwrap();
+        assert!(matches!(
+            q.try_claim(&mut u, &gate(8)).unwrap(),
+            Claim::Wait(_)
+        ));
+        set_slots(&q, Some("clear"), 1, 1, 4).unwrap();
+        slot(q.try_claim(&mut u, &gate(8)).unwrap());
+        assert!(set_slots(&q, Some("0"), 1, 1, 4).is_err());
+        assert!(set_slots(&q, Some("auto"), 1, 5, 4).is_err());
+    }
+
+    #[test]
+    fn in_auto_mode_a_waiter_steps_the_count_from_the_load() {
+        let (_d, q) = queue();
+        let mut holder = q.enqueue(&entry(1, "holder", 1)).unwrap();
+        let _held = slot(q.try_claim(&mut holder, &gate(1)).unwrap());
+        set_slots(&q, Some("auto"), 1, 1, 4).unwrap();
+        // The first sample was taken long enough ago, at an idle machine's ticks.
+        let mut live = slots::read(&q.root).unwrap();
+        let a = live.auto.as_mut().unwrap();
+        (a.ticks, a.sampled, a.changed) = (Some([0, 0, 0, 0]), 1, 1);
+        slots::write(&q.root, &live).unwrap();
+        let mut t = q.enqueue(&entry(2, "next", 2)).unwrap();
+        slot(q.try_claim(&mut t, &gate(1)).unwrap());
+        assert_eq!(slots::read(&q.root).unwrap().slots, 2);
     }
 
     #[test]
@@ -1950,6 +2114,7 @@ mod tests {
             express: 0,
             min_free_gb: 2.0,
             probe: &tight,
+            load: &idle,
         };
         let mut a = q.enqueue(&entry(1, "a", 1)).unwrap();
         let _a = slot(q.try_claim(&mut a, &g).unwrap());
@@ -1973,6 +2138,7 @@ mod tests {
             express: 0,
             min_free_gb: 2.0,
             probe: &|| None,
+            load: &idle,
         };
         slot(q.try_claim(&mut c, &unknown).unwrap());
     }
