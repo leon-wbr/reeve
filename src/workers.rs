@@ -1234,6 +1234,23 @@ pub fn agent(w: &Worker) -> Agent {
     }
 }
 
+/// What `reeve send` types into an idle Codex pane, whose prompt hook then shows the message.
+pub const WAKE_PROMPT: &str =
+    "reeve: a message arrived for you; act on it (`reeve inbox` lists it if it isn't shown)";
+
+/// Whether a message to `w` needs a prompt typed in: a Codex pane at its prompt runs no hook,
+/// and has no Monitor, until something is typed there. Claude's Monitor wakes it by itself.
+pub fn needs_wake(w: &Worker, a: Agent) -> bool {
+    w.agent == Kind::Codex && w.backend == Backend::Pane && a == Agent::Idle
+}
+
+/// Types [`WAKE_PROMPT`] into `w`'s pane when [`needs_wake`]; says whether it did.
+pub fn wake(w: &Worker) -> bool {
+    w.agent == Kind::Codex
+        && needs_wake(w, agent(w))
+        && stdout("herdr", ["pane", "run", &w.handle, WAKE_PROMPT]).is_ok()
+}
+
 /// How to stop a worker's agent by hand.
 fn stop_hint(w: &Worker) -> String {
     match (w.backend, w.agent) {
@@ -2510,6 +2527,25 @@ mod tests {
             dismissed: false,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn only_an_idle_codex_pane_needs_a_prompt_typed_in_for_a_message() {
+        let r = Registry::at(temp("wake"));
+        let mut w = worker(&r, "cx", "w1:p2");
+        assert!(!needs_wake(&w, Agent::Idle));
+        w.agent = Kind::Codex;
+        assert!(needs_wake(&w, Agent::Idle));
+        for busy in [
+            Agent::Working,
+            Agent::Blocked,
+            Agent::Absent,
+            Agent::Unknown,
+        ] {
+            assert!(!needs_wake(&w, busy), "{busy:?}");
+        }
+        w.backend = Backend::Bg;
+        assert!(!needs_wake(&w, Agent::Idle));
     }
 
     #[test]

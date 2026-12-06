@@ -40,15 +40,19 @@ pub fn send(
     } else {
         text.to_string()
     };
-    if addr.remote.is_none() {
-        let r = Registry::at(Registry::default_dir()?);
-        if !r.all()?.iter().any(|w| w.name == addr.name) {
-            return Err(io::Error::other(format!(
-                "no worker {} here; see `reeve ls`, or use NAME@REMOTE for an agent on a remote",
-                addr.name
-            )));
+    let local = match addr.remote {
+        Some(_) => None,
+        None => {
+            let r = Registry::at(Registry::default_dir()?);
+            let w = r.all()?.into_iter().find(|w| w.name == addr.name);
+            Some(w.ok_or_else(|| {
+                io::Error::other(format!(
+                    "no worker {} here; see `reeve ls`, or use NAME@REMOTE for an agent on a remote",
+                    addr.name
+                ))
+            })?)
         }
-    }
+    };
     let remote = addr.remote.as_deref().map(remote::get).transpose()?;
     let now = msg::now_secs();
     let m = msg::compose(from, to, &text, reply_to, ttl, now).map_err(io::Error::other)?;
@@ -57,9 +61,15 @@ pub fn send(
     msg::write_atomic(&store.sent(), &m)?;
     let Some(r) = remote else {
         msg::write_atomic(&store.inbox(), &m)?;
-        println!(
-            "queued {id} for {to}; it sees it through its inbox Monitor, or at its next prompt or tool call"
-        );
+        if local.as_ref().is_some_and(crate::workers::wake) {
+            println!(
+                "queued {id} for {to}, and typed a prompt into its idle Codex pane to show it"
+            );
+        } else {
+            println!(
+                "queued {id} for {to}; it sees it through its inbox Monitor, or at its next prompt or tool call"
+            );
+        }
         return Ok(0);
     };
     let spool = store.spool(&r.name);
@@ -250,7 +260,9 @@ pub fn start_hint(name: &str, kind: crate::workers::Kind) -> String {
         ),
         crate::workers::Kind::Codex => format!(
             "reeve: You are worker {name}. A message sent to you with `reeve send {name}` shows up \
-             at your next prompt or tool call; act on it."
+             at your next prompt or tool call, or as you end your turn; act on it. While you wait \
+             on a job (CI, `reeve heavy`), keep your turn going and poll it: an ended turn is \
+             woken only by a message."
         ),
     }
 }

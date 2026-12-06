@@ -44,6 +44,7 @@ pub fn background_command() -> String {
 
 /// Each hook event setup writes to, with the one group it adds there. Codex needs no
 /// PreToolUse hook: its shell tool already leaves a long command in a background terminal.
+/// It gets a Stop hook instead, as it has no Monitor to hear of messages between turns.
 fn groups(k: Kind) -> Vec<(&'static str, Value)> {
     let context = || json!({ "hooks": [{ "type": "command", "command": context_command(k) }] });
     let mut gs = vec![
@@ -66,6 +67,8 @@ fn groups(k: Kind) -> Vec<(&'static str, Value)> {
                 "hooks": [{ "type": "command", "command": background_command() }]
             }),
         ));
+    } else {
+        gs.push(("Stop", context()));
     }
     gs
 }
@@ -91,12 +94,13 @@ pub enum Piece {
 }
 
 /// Every event setup may write to, so a hook left from another version is found too.
-const EVENTS: [&str; 5] = [
+const EVENTS: [&str; 6] = [
     "SessionStart",
     "UserPromptSubmit",
     "PostToolUse",
     "PreToolUse",
     "PermissionDenied",
+    "Stop",
 ];
 
 pub fn hook_state(settings: &Value, k: Kind) -> Piece {
@@ -994,6 +998,25 @@ mod tests {
         let mut c = json!({});
         add_hook(&mut c, Kind::Codex).unwrap();
         assert!(c["hooks"].get("PermissionDenied").is_none());
+    }
+
+    #[test]
+    fn a_codex_setup_hears_when_a_turn_stops_and_one_without_that_hook_is_stale() {
+        let mut c = others();
+        add_hook(&mut c, Kind::Codex).unwrap();
+        let stops = c["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stops.len(), 2);
+        assert_eq!(stops[0], others()["hooks"]["Stop"][0]);
+        assert_eq!(
+            stops[1]["hooks"][0]["command"],
+            context_command(Kind::Codex)
+        );
+        assert_eq!(hook_state(&c, Kind::Codex), Piece::Ok);
+        c["hooks"]["Stop"].as_array_mut().unwrap().pop();
+        assert_eq!(hook_state(&c, Kind::Codex), Piece::Stale);
+        let mut s = json!({});
+        add_hook(&mut s, C).unwrap();
+        assert!(s["hooks"].get("Stop").is_none());
     }
 
     #[test]

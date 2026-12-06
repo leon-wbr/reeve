@@ -18,7 +18,7 @@ Everything after `--` goes to codex, the prompt last, as with claude. The worker
 - **Herdr pane length.** Herdr types the command into the pane's shell, so the same 1000-byte limit applies; a longer prompt goes through `reports/NAME.prompt.md` as for claude.
 - In a folder Codex hasn't trusted yet, the interactive codex asks first, and Herdr reports it as blocked during startup. reeve doesn't answer that for the user: the tab stays open and the worker shows as blocked until it is answered there. Any agent that stops at a question on start is treated the same way.
 
-`reeve run --agent codex` warns when a Codex usage window is over 80% spent, as a worker that hits the limit stops.
+`reeve run --name` checks the usage of the harness it starts (see `reeve usage`): it warns when a window is over 80% spent, and refuses, naming the other `--agent`, when a window is full or Codex says its limit is reached (`rateLimitReachedType`), as a worker that hits the limit stops. `--force` starts it anyway.
 
 `--agent codex` doesn't combine with `--sandbox` (the container image has claude only) or with `--bg` outside a named worker.
 
@@ -26,7 +26,7 @@ Everything after `--` goes to codex, the prompt last, as with claude. The worker
 
 `reeve setup codex` installs, and `--check` and `--remove` mirror `reeve setup claude`:
 
-- **Hooks** in `~/.codex/hooks.json` (under `CODEX_HOME` when set), the same format as Claude Code's: `reeve ls --brief` at session start, and `reeve hook context` on prompts and tool calls. Codex runs a new or changed hook only after the user trusts it in `/hooks`, and reeve doesn't write that trust for them; setup says so.
+- **Hooks** in `~/.codex/hooks.json` (under `CODEX_HOME` when set), the same format as Claude Code's: `reeve ls --brief` at session start, and `reeve hook context` on prompts, tool calls and Stop. Codex runs a new or changed hook only after the user trusts it in `/hooks`, and reeve doesn't write that trust for them; setup says so.
 - **Skill stub** at `~/.agents/skills/reeve/SKILL.md`, where Codex looks for user skills. Same text as Claude's, pointing at `reeve --skill`.
 - **`--agents-md`** adds the marked reeve block to `~/.codex/AGENTS.md`. When that file links to `~/.claude/CLAUDE.md` and the block is already there, nothing changes.
 - **Rules** in `~/.codex/rules/reeve.rules` let reeve's own bookkeeping commands (`ls`, `wait`, `watch`, `report`, `rm`, `run`, `handoff`, `feedback`, `doctor`, `inbox`, `waiting`, `usage`) run outside the sandbox, which can't write `~/.local/state/reeve`. `reeve heavy` isn't among them, since it runs any command; Codex asks for it as for any other command that needs more than the sandbox.
@@ -39,7 +39,12 @@ Codex hooks get no token count, but their `transcript_path` is the session's rol
 
 ### Messages
 
-Codex has no Monitor tool, so a Codex worker gets a message sent to it with `reeve send NAME` from `reeve hook context`, at its next prompt or tool call; the session-start line tells it so. A background `codex exec` worker exits after its turn and sees one only once resumed.
+Codex has no Monitor tool, so a Codex worker gets a message sent to it with `reeve send NAME` from `reeve hook context`, at its next prompt or tool call; the session-start line tells it so. Two cases have no such call:
+
+- **At the end of a turn**, the Stop hook shows unread messages and keeps the turn going (`decision: block`). It also stops a named worker once (not when `stop_hook_active`) whose report isn't written, a worker that isn't kept open: Codex tends to end its turn to wait on CI or a build, and nothing wakes it after that. It is told to write the report, or to keep polling in the turn.
+- **Idle at its prompt**, a Codex pane runs no hook. `reeve send` then types a short prompt into the pane (`herdr pane run`), and the prompt hook shows the message.
+
+A background `codex exec` worker exits after its turn and sees one only once resumed.
 
 ### Heavy commands
 
