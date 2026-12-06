@@ -295,6 +295,7 @@ fn fake_run_code(
     fs::create_dir_all(&bin).unwrap();
     write_exe(&bin.join("claude"), FAKE_CLAUDE).unwrap();
     write_exe(&bin.join("reeve"), FAKE_REEVE).unwrap();
+    link_node(&bin);
     let root = super::super::root();
     let log = t.path().join("claude-args.log");
     let o = Opts {

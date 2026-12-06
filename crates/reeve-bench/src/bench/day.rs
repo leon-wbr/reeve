@@ -257,6 +257,21 @@ pub(super) fn write_exe(path: &Path, text: &str) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755))
 }
 
+/// Links the real node into a fakes dir. A session's HOME is fresh, so a version manager's
+/// shim (proto) fetches its plugin from the network on every call and can stall a run.
+#[cfg(test)]
+pub(super) fn link_node(bin: &Path) {
+    let out = Command::new("node")
+        .args(["-p", "process.execPath"])
+        .output()
+        .unwrap();
+    std::os::unix::fs::symlink(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        bin.join("node"),
+    )
+    .unwrap();
+}
+
 /// `name` on PATH, skipping `skip`.
 pub fn which(name: &str, skip: Option<&Path>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
