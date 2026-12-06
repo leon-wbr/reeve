@@ -400,6 +400,7 @@ fn the_context_hook_answers_from_the_transcript_and_stays_out_of_the_log() {
     let hook = |payload: &str, env: Option<&str>| {
         let mut c = reeve(d.path(), &["hook", "context"]);
         c.env("XDG_CONFIG_HOME", d.path().join("cfg"))
+            .env_remove("REEVE_HANDOFF_PERCENT")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
         match env {
