@@ -70,11 +70,19 @@ pub struct Entry {
     /// Its command is being stopped or cleaned up, so it isn't paused any more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ending: bool,
+    /// It started in the low lane, so it counts there until it ends; see [`sched::LOW_LANE`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub lane: bool,
 }
 
 impl Entry {
     fn aged(&self, now: u64) -> Priority {
         self.priority.aged(now.saturating_sub(self.since))
+    }
+
+    /// Whether a waiter goes in the low lane: one that has aged past low takes an ordinary slot.
+    fn in_lane(&self, now: u64) -> bool {
+        sched::low_lane(self.aged(now), self.short(false, now))
     }
 
     /// Whether it may use an express slot: a waiter expected to be short, or a run that is
@@ -110,6 +118,8 @@ pub enum Wait {
     Exclusive { label: String, pid: u32 },
     /// A long low-priority run whose lane is full; see [`sched::LOW_LANE`].
     Lane { running: usize },
+    /// It could start, but less disk is free than the floor, in GB.
+    Disk { free: f64, floor: f64 },
 }
 
 impl Wait {
@@ -121,6 +131,7 @@ impl Wait {
             Wait::Memory { .. } => (2, 0, 0),
             Wait::Exclusive { pid, .. } => (3, pid as usize, 0),
             Wait::Lane { running } => (4, running, 0),
+            Wait::Disk { .. } => (5, 0, 0),
         }
     }
 }
@@ -145,6 +156,11 @@ impl std::fmt::Display for Wait {
                 "waiting for the low-priority lane: {running} of {} taken",
                 sched::LOW_LANE
             ),
+            Wait::Disk { free, floor } => write!(
+                f,
+                "waiting for disk: {free:.1} GB free, below the {floor:.1} GB floor \
+                 (REEVE_HEAVY_MIN_DISK)"
+            ),
         }
     }
 }
@@ -157,7 +173,9 @@ pub enum Claim {
 
 /// What a waiter at the head of the line must find before it gets a slot.
 pub struct Gate<'a> {
-    pub slots: usize,
+    /// The waiter's own count, from --slots or REEVE_HEAVY_SLOTS; with neither it nor a live
+    /// count, the queue starts auto mode.
+    pub slots: Option<usize>,
     /// Slots on top of `slots` that only runs expected to be short may use.
     pub express: usize,
     /// GB that must stay free once one heavy run is going; 0 turns the check off.
@@ -165,6 +183,9 @@ pub struct Gate<'a> {
     pub probe: &'a dyn Fn() -> Option<Mem>,
     /// The load, for the live slot count's auto mode.
     pub load: &'a dyn Fn() -> slots::Sample,
+    /// GB of disk that must stay free once one heavy run is going; 0 turns the check off.
+    pub min_disk_gb: f64,
+    pub disk: &'a dyn Fn() -> Option<f64>,
 }
 
 impl std::fmt::Debug for Held {
@@ -436,6 +457,7 @@ impl Queue {
             &self.slots_dir().join(format!("{}.json", e.pid)),
             &Entry {
                 since: now_ms(),
+                lane: !e.exclusive && e.in_lane(now_ms()),
                 ..e
             },
         )?;
@@ -443,11 +465,13 @@ impl Queue {
         Ok(Claim::Slot(Box::new(slot)))
     }
 
-    /// The slot count: the live one if set (stepped first in auto mode), else the waiter's own.
-    /// Called under the queue's lock, so waiters take turns stepping it.
+    /// The slot count: the live one if set (stepped first in auto mode), else the waiter's own,
+    /// else auto mode starts. Called under the queue's lock, so waiters take turns stepping it.
     fn slots(&self, gate: &Gate, waiting: usize) -> usize {
-        let Some(mut live) = slots::read(&self.root) else {
-            return gate.slots;
+        let mut live = match (slots::read(&self.root), gate.slots) {
+            (Some(live), _) => live,
+            (None, Some(n)) => return n,
+            (None, None) => slots::Live::auto(default_slots(cores()), 1, cores(), now_ms()),
         };
         let running = self.running().len();
         if live.tick(gate.load, gate.min_free_gb, running, waiting, now_ms()) {
@@ -460,11 +484,10 @@ impl Queue {
     fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate, slots: usize) -> Option<Wait> {
         let now = now_ms();
         let running = self.running();
-        let lane = |e: &Entry, going| sched::low_lane(e.priority, e.short(going, now));
         let (lane_running, others): (Vec<&Entry>, Vec<&Entry>) =
-            running.iter().partition(|r| lane(r, true));
-        let turn = if lane(e, false) {
-            let lane_ahead = ahead.iter().filter(|w| lane(w, false)).count();
+            running.iter().partition(|r| r.lane);
+        let turn = if e.in_lane(now) {
+            let lane_ahead = ahead.iter().filter(|w| w.in_lane(now)).count();
             match sched::lane_turn(lane_ahead, lane_running.len()) {
                 Turn::Full => {
                     return Some(Wait::Lane {
@@ -477,7 +500,7 @@ impl Queue {
             let others: Vec<bool> = others.iter().map(|r| r.short(true, now)).collect();
             let short: Vec<bool> = ahead
                 .iter()
-                .filter(|w| !lane(w, false))
+                .filter(|w| !w.in_lane(now))
                 .map(|w| w.short(false, now))
                 .collect();
             let room = Room {
@@ -496,7 +519,16 @@ impl Queue {
             }
             Turn::Go => {}
         }
-        if running.is_empty() || gate.min_free_gb <= 0.0 {
+        if running.is_empty() {
+            return None;
+        }
+        if let Some(free) = (gate.disk)().filter(|f| *f < gate.min_disk_gb) {
+            return Some(Wait::Disk {
+                free,
+                floor: gate.min_disk_gb,
+            });
+        }
+        if gate.min_free_gb <= 0.0 {
             return None;
         }
         let free = (gate.probe)()?.free_gb();
@@ -674,6 +706,10 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+fn cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
 pub fn default_slots(cores: usize) -> usize {
     (cores / 4).max(1)
 }
@@ -715,6 +751,16 @@ fn history() -> History {
 
 /// Free memory, in GB, below which a second heavy run waits.
 pub const DEFAULT_MIN_FREE_GB: f64 = 2.0;
+/// Free disk, in GB, below which a second heavy run waits: builds died of ENOSPC near this.
+pub const DEFAULT_MIN_DISK_GB: f64 = 3.0;
+
+/// Free disk on the volume holding `path`, in GB.
+fn disk_free_gb(path: &Path) -> Option<f64> {
+    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    (unsafe { libc::statvfs(c.as_ptr(), &mut st) } == 0)
+        .then(|| st.f_bavail as f64 * st.f_frsize as f64 / (1u64 << 30) as f64)
+}
 
 #[derive(clap::Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -724,7 +770,8 @@ pub struct Args {
     /// Shown by `reeve heavy ls` [default: the command]
     #[arg(long)]
     label: Option<String>,
-    /// How many heavy commands may run at once [default: a quarter of the cores, at least 1]
+    /// How many heavy commands may run at once, while no live count is set (`reeve heavy slots`)
+    /// [default: auto, following the load]
     #[arg(long, env = "REEVE_HEAVY_SLOTS", value_parser = clap::value_parser!(u32).range(1..))]
     slots: Option<u32>,
     /// GB of memory that must be free for a run to start while another is going; 0 turns the
@@ -737,6 +784,16 @@ pub struct Args {
         value_parser = parse_gb
     )]
     min_free: f64,
+    /// GB of disk that must be free for a run to start while another is going; 0 turns the check
+    /// off. The first run always starts
+    #[arg(
+        long,
+        env = "REEVE_HEAVY_MIN_DISK",
+        value_name = "GB",
+        default_value_t = DEFAULT_MIN_DISK_GB,
+        value_parser = parse_gb
+    )]
+    min_disk: f64,
     /// Slots on top of --slots for runs expected to be short: three in four of the label's last
     /// few runs took at most 3 minutes. 0 turns them off
     #[arg(long, value_name = "N", env = "REEVE_HEAVY_EXPRESS", default_value_t = DEFAULT_EXPRESS)]
@@ -865,10 +922,13 @@ struct Job {
     ev_label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lock: Option<String>,
-    slots: usize,
+    #[serde(default)]
+    slots: Option<usize>,
     #[serde(default)]
     express: usize,
     min_free_gb: f64,
+    #[serde(default)]
+    min_disk_gb: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     limit_ms: Option<u64>,
     cwd: String,
@@ -1019,22 +1079,20 @@ pub fn main(
             return Ok(0);
         }
         Some(Sub::Slots { value, min, max }) => {
-            let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
             let fallback = args
                 .slots
-                .map_or_else(|| default_slots(cores), |n| n as usize);
-            let max = max.map_or((cores / 2).max(min as usize), |m| m as usize);
+                .map_or_else(|| default_slots(cores()), |n| n as usize);
+            let max = max.map_or(cores().max(min as usize), |m| m as usize);
             set_slots(&q, value.as_deref(), fallback, min as usize, max)?;
-            let source = match args.slots {
-                Some(_) => "--slots or REEVE_HEAVY_SLOTS",
-                None => "a quarter of the cores",
-            };
-            match slots::read(&q.root) {
-                Some(live) => println!("{}", live.describe()),
-                None => println!(
-                    "slots: {fallback} ({source}; each waiter keeps the count it started with \
-                     until one is set with `reeve heavy slots N|auto`)"
+            match (slots::read(&q.root), args.slots) {
+                (Some(live), _) => println!("{}", live.describe()),
+                (None, Some(n)) => println!(
+                    "slots: {n} (--slots or REEVE_HEAVY_SLOTS; each waiter keeps the count it \
+                     started with until one is set with `reeve heavy slots N|auto`)"
                 ),
+                (None, None) => {
+                    println!("slots: auto, from the next run (`reeve heavy slots N` fixes it)")
+                }
             }
             let now = now_ms();
             let why = |pid| q.why(pid);
@@ -1063,10 +1121,7 @@ pub fn main(
             "nothing to run: reeve heavy [--label L] -- <command...>",
         ));
     }
-    let slots = args.slots.map_or_else(
-        || default_slots(std::thread::available_parallelism().map_or(1, |n| n.get())),
-        |n| n as usize,
-    );
+    let slots = args.slots.map(|n| n as usize);
     // Without a label only the program's name is logged, not its arguments.
     let ev_label = args.label.clone().unwrap_or_else(|| {
         Path::new(&args.cmd[0])
@@ -1085,12 +1140,15 @@ pub fn main(
     // runner owns it, and the command gets its own group, killed when it ends so no test workers
     // outlive it.
     let interactive = unsafe { libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp() };
+    let disk = || disk_free_gb(&q.root);
     let gate = Gate {
         slots,
         express: args.express,
         min_free_gb: args.min_free,
         probe: &mem::probe,
         load: &slots::sample,
+        min_disk_gb: args.min_disk,
+        disk: &disk,
     };
     if interactive {
         let me = Entry {
@@ -1108,6 +1166,7 @@ pub fn main(
         slots,
         express: args.express,
         min_free_gb: args.min_free,
+        min_disk_gb: args.min_disk,
         limit_ms: args.timeout.map(|l| l.as_millis() as u64),
         tree: tree(&cwd()),
         cwd: cwd(),
@@ -1187,6 +1246,7 @@ fn entry(pid: u32, label: String, lock: Option<String>, job: Option<String>) -> 
         priority: Priority::Normal,
         exclusive: false,
         ending: false,
+        lane: false,
     }
 }
 
@@ -1262,12 +1322,15 @@ fn runner(q: &Queue, dir: &Path, worker: impl FnOnce() -> Option<String>) -> io:
     alive.write_all(std::process::id().to_string().as_bytes())?;
     let mut ev = Event::start("heavy");
     ev.label = Some(job.ev_label.clone());
+    let disk = || disk_free_gb(&q.root);
     let gate = Gate {
         slots: job.slots,
         express: job.express,
         min_free_gb: job.min_free_gb,
         probe: &mem::probe,
         load: &slots::sample,
+        min_disk_gb: job.min_disk_gb,
+        disk: &disk,
     };
     // Looked up before the run, in this detached runner, so the caller never waits on it and
     // `reeve watch` can tell the worker waits on its own job.
@@ -1818,6 +1881,7 @@ mod tests {
             priority: Priority::Normal,
             exclusive: false,
             ending: false,
+            lane: false,
         }
     }
 
@@ -1854,11 +1918,13 @@ mod tests {
 
     fn gate(slots: usize) -> Gate<'static> {
         Gate {
-            slots,
+            slots: Some(slots),
             express: 0,
             min_free_gb: 0.0,
             probe: &|| None,
             load: &idle,
+            min_disk_gb: 0.0,
+            disk: &|| None,
         }
     }
 
@@ -2180,6 +2246,61 @@ mod tests {
     }
 
     #[test]
+    fn a_low_waiter_aged_past_low_leaves_the_lane_for_an_ordinary_slot() {
+        // 6 Dec 2026: three aged low runs waited over an hour behind one long one in the lane.
+        let (_d, q) = queue();
+        let mut long = q.enqueue(&with(1, "sweep", 0, Priority::Low)).unwrap();
+        let _lane = slot(q.try_claim(&mut long, &gate(2)).unwrap());
+        let mut fresh = q.enqueue(&with(2, "regen", 1000, Priority::Low)).unwrap();
+        let lane_full = Claim::Wait(Wait::Lane { running: 1 });
+        assert_eq!(q.try_claim(&mut fresh, &gate(2)).unwrap(), lane_full);
+        let mut old = q
+            .enqueue(&with(3, "check", sched::AGE_MS + 1000, Priority::Low))
+            .unwrap();
+        let _old = slot(q.try_claim(&mut old, &gate(2)).unwrap());
+        assert_eq!(q.try_claim(&mut fresh, &gate(2)).unwrap(), lane_full);
+    }
+
+    #[test]
+    fn a_short_low_run_that_overruns_stays_out_of_the_lane() {
+        let (_d, q) = queue();
+        let mut quick = q
+            .enqueue(&Entry {
+                priority: Priority::Low,
+                ..expecting(1, "dry", 1, 60_000)
+            })
+            .unwrap();
+        let mut quick = slot(q.try_claim(&mut quick, &gate(2)).unwrap());
+        let overrun = Entry {
+            since: now_ms() - sched::OVERRUN_MS,
+            ..quick.entry.clone()
+        };
+        q.update(&mut quick, overrun).unwrap();
+        let mut long = q.enqueue(&with(2, "sweep", 1000, Priority::Low)).unwrap();
+        slot(q.try_claim(&mut long, &gate(2)).unwrap());
+    }
+
+    #[test]
+    fn without_a_live_or_explicit_count_the_queue_starts_auto_mode_up_to_all_cores() {
+        let (_d, q) = queue();
+        let mut t = q.enqueue(&entry(1, "a", 1)).unwrap();
+        let _a = slot(q.try_claim(&mut t, &gate(1)).unwrap());
+        assert_eq!(
+            slots::read(&q.root),
+            None,
+            "an explicit count writes nothing"
+        );
+        let auto = Gate {
+            slots: None,
+            ..gate(1)
+        };
+        let mut t = q.enqueue(&entry(2, "b", 2)).unwrap();
+        let _b = slot(q.try_claim(&mut t, &auto).unwrap());
+        let a = slots::read(&q.root).unwrap().auto.unwrap();
+        assert_eq!((a.min, a.max), (1, cores()));
+    }
+
+    #[test]
     fn a_waiter_whose_ticket_vanished_rejoins_the_queue() {
         let (_d, q) = queue();
         let mut t = q.enqueue(&entry(2, "lost", 1)).unwrap();
@@ -2236,11 +2357,9 @@ mod tests {
             })
         };
         let g = Gate {
-            slots: 4,
-            express: 0,
             min_free_gb: 2.0,
             probe: &tight,
-            load: &idle,
+            ..gate(4)
         };
         let mut a = q.enqueue(&entry(1, "a", 1)).unwrap();
         let _a = slot(q.try_claim(&mut a, &g).unwrap());
@@ -2260,13 +2379,30 @@ mod tests {
         let _b = slot(q.try_claim(&mut b, &off).unwrap());
         let mut c = q.enqueue(&entry(3, "c", 3)).unwrap();
         let unknown = Gate {
-            slots: 4,
-            express: 0,
             min_free_gb: 2.0,
-            probe: &|| None,
-            load: &idle,
+            ..gate(4)
         };
         slot(q.try_claim(&mut c, &unknown).unwrap());
+    }
+
+    #[test]
+    fn below_the_disk_floor_only_the_first_run_starts() {
+        let (_d, q) = queue();
+        let g = Gate {
+            min_disk_gb: 3.0,
+            disk: &|| Some(1.5),
+            ..gate(4)
+        };
+        let mut a = q.enqueue(&entry(1, "a", 1)).unwrap();
+        let _a = slot(q.try_claim(&mut a, &g).unwrap());
+        let mut b = q.enqueue(&entry(2, "b", 2)).unwrap();
+        let w = Wait::Disk {
+            free: 1.5,
+            floor: 3.0,
+        };
+        assert_eq!(q.try_claim(&mut b, &g).unwrap(), Claim::Wait(w.clone()));
+        assert!(w.to_string().contains("1.5 GB free"), "{w}");
+        slot(q.try_claim(&mut b, &gate(4)).unwrap());
     }
 
     fn exclusive(pid: u32, label: &str) -> Entry {
@@ -2346,9 +2482,10 @@ mod tests {
             label: "build".into(),
             ev_label: "cargo".into(),
             lock: None,
-            slots: 1,
+            slots: Some(1),
             express: 1,
             min_free_gb: 2.0,
+            min_disk_gb: 0.0,
             limit_ms: None,
             cwd: "/w".into(),
             priority: Priority::Normal,
