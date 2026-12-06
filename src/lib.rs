@@ -411,7 +411,7 @@ enum Hook {
     /// ~/.config/reeve/config.json, else 35) percent of the window the session ends at: Codex's
     /// context window, or Claude Code's auto-compact window. REEVE_HANDOFF_TOKENS (else
     /// `handoff_tokens`) sets a token count instead. Either way it stays below 75% of the window
-    /// and 50K before its end
+    /// and 50K before its end. REEVE_HANDOFF=off (else `"handoff": false`) turns the check off
     Context,
     /// Read a PreToolUse hook's JSON on stdin and send a Bash call that starts with
     /// `reeve heavy` to the background
