@@ -503,6 +503,18 @@ pub fn codex_args(report: &Path, inbox: Option<&Path>, flags: &[String]) -> Vec<
         .collect()
 }
 
+/// The interactive codex runs its turns, hooks and shell commands in a shared app-server daemon,
+/// started with the environment of whichever codex came first; a later worker's hooks would see
+/// that worker's `REEVE_WORKER` and pane, and take its messages. `--no-daemon` keeps each
+/// worker's server its own, unless its arguments name one to connect to.
+pub fn own_server(flags: &[String]) -> Vec<String> {
+    let chosen = flags
+        .iter()
+        .any(|a| a == "--no-daemon" || a == "--remote" || a.starts_with("--remote="));
+    let extra = (!chosen).then(|| "--no-daemon".to_string());
+    flags.iter().cloned().chain(extra).collect()
+}
+
 pub fn agent_args(
     kind: Kind,
     name: &str,
@@ -1323,6 +1335,10 @@ pub fn run(
     let opened = match backend {
         Backend::Pane => {
             let file = reports.join(format!("{name}.prompt.md"));
+            let own = match kind {
+                Kind::Codex => own_server(&own),
+                Kind::Claude => own,
+            };
             pane_argv(kind, &own, &prompt, &file)
                 .map_err(io::Error::other)
                 .and_then(|argv| {
@@ -2527,6 +2543,23 @@ mod tests {
             dismissed: false,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_codex_pane_runs_its_own_app_server_unless_told_where_to_connect() {
+        assert_eq!(
+            own_server(&s(&["-m", "o9"])),
+            s(&["-m", "o9", "--no-daemon"])
+        );
+        assert_eq!(own_server(&s(&["--no-daemon"])), s(&["--no-daemon"]));
+        assert_eq!(
+            own_server(&s(&["--remote", "ws://h"])),
+            s(&["--remote", "ws://h"])
+        );
+        assert_eq!(
+            own_server(&s(&["--remote=ws://h"])),
+            s(&["--remote=ws://h"])
+        );
     }
 
     #[test]
