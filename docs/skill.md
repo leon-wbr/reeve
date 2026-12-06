@@ -40,7 +40,7 @@ A worker opens its PR as a draft (`gh pr create --draft`), done once checks pass
 
 ## Handoffs
 
-The hook `reeve setup claude` (or `codex`) installs adds a "Context check" line past the threshold. Finish the step in hand, write your notes and hand off unasked:
+The hook `reeve setup claude` (or `codex`) installs adds a "Context check" line past the threshold, by default 35% of the window you'd auto-compact at. Finish the step in hand, write your notes and hand off unasked:
 
 ```sh
 reeve handoff --name NAME-2 --notes handoff.md   # goal, what's done, what's next, open questions

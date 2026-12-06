@@ -407,8 +407,11 @@ enum InboxCmd {
 #[derive(Subcommand)]
 enum Hook {
     /// Read the hook's JSON on stdin and, past the handoff threshold, tell the session to hand
-    /// off. The threshold is REEVE_HANDOFF_TOKENS, else `handoff_tokens` in
-    /// ~/.config/reeve/config.json, else 350000
+    /// off. The threshold is REEVE_HANDOFF_PERCENT (else `handoff_percent` in
+    /// ~/.config/reeve/config.json, else 35) percent of the window the session ends at: Codex's
+    /// context window, or Claude Code's auto-compact window. REEVE_HANDOFF_TOKENS (else
+    /// `handoff_tokens`) sets a token count instead. Either way it stays below 75% of the window
+    /// and 50K before its end
     Context,
     /// Read a PreToolUse hook's JSON on stdin and send a Bash call that starts with
     /// `reeve heavy` to the background
