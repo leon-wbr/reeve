@@ -43,19 +43,34 @@ impl Threshold {
 
 /// Each of `REEVE_HANDOFF_TOKENS` and `REEVE_HANDOFF_PERCENT` beats its key in the config file
 /// (`handoff_tokens`, `handoff_percent`); a value that isn't a positive whole number is skipped.
-pub fn threshold(tokens: Option<&str>, percent: Option<&str>, config: Option<&str>) -> Threshold {
+/// None when handoffs are off: `REEVE_HANDOFF=off`, or `"handoff": false` without
+/// `REEVE_HANDOFF=on`.
+pub fn threshold(
+    handoff: Option<&str>,
+    tokens: Option<&str>,
+    percent: Option<&str>,
+    config: Option<&str>,
+) -> Option<Threshold> {
     let config: Value = config
         .and_then(|c| serde_json::from_str(c).ok())
         .unwrap_or_default();
+    let on = match handoff.map(str::trim) {
+        Some("on") => true,
+        Some("off") => false,
+        _ => config["handoff"].as_bool().unwrap_or(true),
+    };
+    if !on {
+        return None;
+    }
     let pick = |env: Option<&str>, key: &str| {
         env.and_then(|e| e.trim().parse().ok())
             .filter(|n| *n > 0)
             .or_else(|| positive(&config[key]))
     };
-    Threshold {
+    Some(Threshold {
         tokens: pick(tokens, "handoff_tokens"),
         percent: pick(percent, "handoff_percent").unwrap_or(DEFAULT_PERCENT),
-    }
+    })
 }
 
 /// Context the assistant turn `back` turns before the last one read, from a transcript's tail:
@@ -221,12 +236,18 @@ fn hook_with(stdin: impl Read, messages: impl FnOnce(&Value) -> Option<String>) 
         return None;
     }
     let check = || {
-        let tail = tail_of(Path::new(payload["transcript_path"].as_str()?)).ok()?;
         let env = |k| std::env::var(k).ok();
         let (tokens, percent) = (env("REEVE_HANDOFF_TOKENS"), env("REEVE_HANDOFF_PERCENT"));
         let read = |p: Option<PathBuf>| fs::read_to_string(p?).ok();
         let config = read(config_path());
-        let t = threshold(tokens.as_deref(), percent.as_deref(), config.as_deref());
+        let handoff = env("REEVE_HANDOFF");
+        let t = threshold(
+            handoff.as_deref(),
+            tokens.as_deref(),
+            percent.as_deref(),
+            config.as_deref(),
+        )?;
+        let tail = tail_of(Path::new(payload["transcript_path"].as_str()?)).ok()?;
         let claude = crate::setup::Paths::default_dir().ok();
         let settings = read(claude.map(|d| d.join("settings.json")));
         let compact = env("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
@@ -485,17 +506,20 @@ mod tests {
 
     #[test]
     fn the_env_beats_the_config_which_beats_the_default() {
-        let t = |tokens, percent| Threshold { tokens, percent };
+        let t = |tokens, percent| Some(Threshold { tokens, percent });
         let config = r#"{"handoff_tokens": 200000, "handoff_percent": 40}"#;
-        assert_eq!(threshold(None, None, None), PCT);
-        assert_eq!(threshold(None, None, Some(config)), t(Some(200_000), 40));
+        assert_eq!(threshold(None, None, None, None), Some(PCT));
         assert_eq!(
-            threshold(Some("500000"), Some("20"), Some(config)),
+            threshold(None, None, None, Some(config)),
+            t(Some(200_000), 40)
+        );
+        assert_eq!(
+            threshold(None, Some("500000"), Some("20"), Some(config)),
             t(Some(500_000), 20)
         );
         for bad in ["", "x", "0", "-5"] {
             assert_eq!(
-                threshold(Some(bad), Some(bad), Some(config)),
+                threshold(None, Some(bad), Some(bad), Some(config)),
                 t(Some(200_000), 40),
                 "{bad}"
             );
@@ -506,8 +530,20 @@ mod tests {
             "{ nope",
             "{}",
         ] {
-            assert_eq!(threshold(None, None, Some(bad)), PCT, "{bad}");
+            assert_eq!(threshold(None, None, None, Some(bad)), Some(PCT), "{bad}");
         }
+    }
+
+    #[test]
+    fn handoffs_turn_off_in_the_config_or_the_env_and_the_env_wins() {
+        let off = Some(r#"{"handoff": false, "handoff_percent": 40}"#);
+        assert_eq!(threshold(None, None, None, off), None);
+        assert_eq!(threshold(Some("off"), None, None, None), None);
+        assert_eq!(threshold(Some("on"), None, None, off).unwrap().percent, 40);
+        assert_eq!(threshold(Some("x"), None, None, off), None);
+        let on = Some(r#"{"handoff": true}"#);
+        assert_eq!(threshold(None, None, None, on), Some(PCT));
+        assert_eq!(threshold(Some("off"), None, None, on), None);
     }
 
     #[test]
