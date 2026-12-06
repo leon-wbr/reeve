@@ -1,4 +1,5 @@
 use super::*;
+use crate::bench::day::link_node;
 
 #[test]
 fn the_ledger_counts_a_job_done_once_and_splits_short_from_long() {
@@ -221,6 +222,7 @@ fn a_fake_run_starts_the_workers_measures_the_jobs_and_is_scored() {
     fs::create_dir_all(&bin).unwrap();
     write_exe(&bin.join("claude"), FAKE_CLAUDE).unwrap();
     write_exe(&bin.join("reeve"), FAKE_REEVE).unwrap();
+    link_node(&bin);
     let log = t.path().join("claude-args.log");
     let arm = r#"{ "settingSources": "project,local", "setup": "arms/reeve", "workers": 2, "jobs": 2, "jobMb": 20, "jobSeconds": 1, "budgetMb": 100, "env": { "REEVE_HEAVY_SLOTS": "3" } }"#;
     let o = Opts {
@@ -363,6 +365,7 @@ fn the_scripted_claude_runs_each_workers_jobs_through_reeve_heavy() {
     let bin = t.path().join("fakes");
     fs::create_dir_all(&bin).unwrap();
     write_exe(&bin.join("reeve"), FAKE_REEVE).unwrap();
+    link_node(&bin);
     let arm = r#"{ "workers": 2, "jobs": 2, "jobMb": 8, "jobPasses": 2, "budgetMb": 0,
         "shortJobs": 1, "shortPasses": 1, "history": { "job-short": 5000 } }"#;
     let o = Opts {
