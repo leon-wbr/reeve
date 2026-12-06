@@ -220,6 +220,19 @@ pub fn agent_check(name: &str, version: Option<&str>, required: bool) -> Option<
     }
 }
 
+/// A fixed `REEVE_HEAVY_SLOTS` keeps `reeve heavy` from following the load wherever no live
+/// count is set: on 6 Dec 2026 it held a dozen workers' runs at 3 slots on a half-idle machine.
+pub fn slots_check(env: Option<&str>) -> Option<Check> {
+    let n = env.filter(|v| !v.is_empty())?;
+    Some(problem(
+        Status::Note,
+        format!(
+            "REEVE_HEAVY_SLOTS={n} pins reeve heavy at {n} slots instead of following the load"
+        ),
+        "unset it (also in Claude Code's settings.json `env`) and let `reeve heavy slots auto` decide",
+    ))
+}
+
 pub fn gone_checks(names: &[String]) -> Vec<Check> {
     names
         .iter()
@@ -436,6 +449,9 @@ pub fn main(version: &str) -> io::Result<i32> {
         )),
     }
 
+    checks.extend(slots_check(
+        std::env::var("REEVE_HEAVY_SLOTS").ok().as_deref(),
+    ));
     checks.extend(remote_state());
 
     let (out, passed) = render(&checks);
@@ -446,6 +462,15 @@ pub fn main(version: &str) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fixed_heavy_slot_count_in_the_env_is_flagged() {
+        assert_eq!(slots_check(None), None);
+        assert_eq!(slots_check(Some("")), None);
+        let c = slots_check(Some("3")).unwrap();
+        assert_eq!(c.status, Status::Note);
+        assert!(c.what.contains("pins reeve heavy at 3 slots"), "{}", c.what);
+    }
 
     #[test]
     fn missing_from_path_fails_and_a_profile_only_path_is_a_note() {
