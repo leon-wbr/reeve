@@ -720,12 +720,23 @@ pub fn main() -> ExitCode {
             agent,
             worktree,
             keep_open,
+            force,
             args,
             ..
         } => {
             ev.worker = Some(name.clone());
+            let gate = match usage::start_check(agent) {
+                Err(why) if !force => Err(io::Error::other(why)),
+                Err(w) | Ok(Some(w)) => {
+                    eprintln!("reeve: {w}");
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+            };
             let backend = workers::Backend::choose(pane, bg, in_herdr());
-            let moved = if worktree {
+            let moved = if gate.is_err() {
+                gate
+            } else if worktree {
                 std::env::current_dir()
                     .and_then(|d| run::worktree(&d, &name))
                     .and_then(std::env::set_current_dir)
@@ -735,12 +746,6 @@ pub fn main() -> ExitCode {
             if let Some(w) = std::env::current_dir()
                 .ok()
                 .and_then(|d| run::cwd_warning(&d))
-            {
-                eprintln!("reeve: {w}");
-            }
-            if let Some(w) = (agent == workers::Kind::Codex)
-                .then(usage::codex_warning)
-                .flatten()
             {
                 eprintln!("reeve: {w}");
             }
