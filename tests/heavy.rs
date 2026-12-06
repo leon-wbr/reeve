@@ -10,7 +10,9 @@ fn heavy(state: &Path, args: &[&str]) -> Command {
         .env("REEVE_EVENTS", state.join("events.jsonl"))
         .stdin(Stdio::null())
         .env_remove("REEVE_HEAVY")
-        .env_remove("REEVE_HEAVY_SLOTS")
+        // A fixed count and no disk floor: auto mode and the disk would tie the tests to the machine's load.
+        .env("REEVE_HEAVY_SLOTS", "4")
+        .env("REEVE_HEAVY_MIN_DISK", "0")
         .env_remove("REEVE_HEAVY_TIMEOUT")
         .env_remove("REEVE_HEAVY_MIN_FREE")
         .env_remove("REEVE_HEAVY_EXPRESS")
