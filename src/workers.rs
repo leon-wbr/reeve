@@ -503,6 +503,18 @@ pub fn codex_args(report: &Path, inbox: Option<&Path>, flags: &[String]) -> Vec<
         .collect()
 }
 
+/// The interactive codex runs its turns, hooks and shell commands in a shared app-server daemon,
+/// started with the environment of whichever codex came first; a later worker's hooks would see
+/// that worker's `REEVE_WORKER` and pane, and take its messages. `--no-daemon` keeps each
+/// worker's server its own, unless its arguments name one to connect to.
+pub fn own_server(flags: &[String]) -> Vec<String> {
+    let chosen = flags
+        .iter()
+        .any(|a| a == "--no-daemon" || a == "--remote" || a.starts_with("--remote="));
+    let extra = (!chosen).then(|| "--no-daemon".to_string());
+    flags.iter().cloned().chain(extra).collect()
+}
+
 pub fn agent_args(
     kind: Kind,
     name: &str,
@@ -1234,6 +1246,23 @@ pub fn agent(w: &Worker) -> Agent {
     }
 }
 
+/// What `reeve send` types into an idle Codex pane, whose prompt hook then shows the message.
+pub const WAKE_PROMPT: &str =
+    "reeve: a message arrived for you; act on it (`reeve inbox` lists it if it isn't shown)";
+
+/// Whether a message to `w` needs a prompt typed in: a Codex pane at its prompt runs no hook,
+/// and has no Monitor, until something is typed there. Claude's Monitor wakes it by itself.
+pub fn needs_wake(w: &Worker, a: Agent) -> bool {
+    w.agent == Kind::Codex && w.backend == Backend::Pane && a == Agent::Idle
+}
+
+/// Types [`WAKE_PROMPT`] into `w`'s pane when [`needs_wake`]; says whether it did.
+pub fn wake(w: &Worker) -> bool {
+    w.agent == Kind::Codex
+        && needs_wake(w, agent(w))
+        && stdout("herdr", ["pane", "run", &w.handle, WAKE_PROMPT]).is_ok()
+}
+
 /// How to stop a worker's agent by hand.
 fn stop_hint(w: &Worker) -> String {
     match (w.backend, w.agent) {
@@ -1306,6 +1335,10 @@ pub fn run(
     let opened = match backend {
         Backend::Pane => {
             let file = reports.join(format!("{name}.prompt.md"));
+            let own = match kind {
+                Kind::Codex => own_server(&own),
+                Kind::Claude => own,
+            };
             pane_argv(kind, &own, &prompt, &file)
                 .map_err(io::Error::other)
                 .and_then(|argv| {
@@ -2510,6 +2543,42 @@ mod tests {
             dismissed: false,
             extra: Default::default(),
         }
+    }
+
+    #[test]
+    fn a_codex_pane_runs_its_own_app_server_unless_told_where_to_connect() {
+        assert_eq!(
+            own_server(&s(&["-m", "o9"])),
+            s(&["-m", "o9", "--no-daemon"])
+        );
+        assert_eq!(own_server(&s(&["--no-daemon"])), s(&["--no-daemon"]));
+        assert_eq!(
+            own_server(&s(&["--remote", "ws://h"])),
+            s(&["--remote", "ws://h"])
+        );
+        assert_eq!(
+            own_server(&s(&["--remote=ws://h"])),
+            s(&["--remote=ws://h"])
+        );
+    }
+
+    #[test]
+    fn only_an_idle_codex_pane_needs_a_prompt_typed_in_for_a_message() {
+        let r = Registry::at(temp("wake"));
+        let mut w = worker(&r, "cx", "w1:p2");
+        assert!(!needs_wake(&w, Agent::Idle));
+        w.agent = Kind::Codex;
+        assert!(needs_wake(&w, Agent::Idle));
+        for busy in [
+            Agent::Working,
+            Agent::Blocked,
+            Agent::Absent,
+            Agent::Unknown,
+        ] {
+            assert!(!needs_wake(&w, busy), "{busy:?}");
+        }
+        w.backend = Backend::Bg;
+        assert!(!needs_wake(&w, Agent::Idle));
     }
 
     #[test]

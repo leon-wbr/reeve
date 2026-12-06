@@ -104,6 +104,12 @@ impl Limit {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Reading {
     pub agent: &'static str,
+    /// The subscription the CLI is signed in with, as the CLI names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// What Codex calls the limit it says is reached; it can stop work before a window shows 100%.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_reached: Option<String>,
     /// Only the windows the provider has.
     pub windows: Vec<Window>,
     /// Why nothing could be read at all.
@@ -120,6 +126,8 @@ impl Reading {
     fn unknown(agent: &'static str, source: &str, why: &str) -> Reading {
         Reading {
             agent,
+            plan: None,
+            limit_reached: None,
             windows: vec![],
             unknown: Some(why.into()),
             read_at: None,
@@ -187,6 +195,8 @@ pub fn claude_from(snap: &Value, now: u64, source: &str) -> Reading {
     };
     Reading {
         agent: "claude",
+        plan: None,
+        limit_reached: None,
         windows: [
             window("five_hour", "session"),
             window("seven_day", "weekly"),
@@ -201,6 +211,30 @@ pub fn claude_from(snap: &Value, now: u64, source: &str) -> Reading {
     }
 }
 
+/// The plan in Claude Code's account file: its display name, else the organization type
+/// without its `claude_` prefix. The statusline payload carries no plan.
+pub fn claude_plan(config: &Value) -> Option<String> {
+    let account = &config["oauthAccount"];
+    account["planDisplayName"]
+        .as_str()
+        .or_else(|| {
+            account["organizationType"]
+                .as_str()
+                .map(|t| t.trim_start_matches("claude_"))
+        })
+        .filter(|p| !p.is_empty())
+        .map(String::from)
+}
+
+/// Claude Code's account file: `$CLAUDE_CONFIG_DIR/.claude.json`, else `~/.claude.json`.
+fn claude_config() -> Option<Value> {
+    let path = match std::env::var_os("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(d) => PathBuf::from(d).join(".claude.json"),
+        None => std::env::home_dir()?.join(".claude.json"),
+    };
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 pub fn claude(now: u64) -> Reading {
     let source = "Claude Code's statusline, kept by `reeve usage record`";
     let path = match claude_path() {
@@ -211,7 +245,10 @@ pub fn claude(now: u64) -> Reading {
         .ok()
         .and_then(|s| serde_json::from_str::<Value>(&s).ok());
     match snap {
-        Some(s) => claude_from(&s, now, source),
+        Some(s) => Reading {
+            plan: claude_config().as_ref().and_then(claude_plan),
+            ..claude_from(&s, now, source)
+        },
         None => Reading::unknown(
             "claude",
             source,
@@ -240,6 +277,8 @@ pub fn codex_from(result: &Value, now: u64) -> Reading {
     };
     Reading {
         agent: "codex",
+        plan: limits["planType"].as_str().map(String::from),
+        limit_reached: limits["rateLimitReachedType"].as_str().map(String::from),
         windows: [window(300, "session"), window(10_080, "weekly")]
             .into_iter()
             .flatten()
@@ -318,10 +357,38 @@ pub fn codex(now: u64) -> Reading {
     }
 }
 
-/// Used share of a window over which a new Codex worker is warned it may not finish.
+/// Why a harness can't take new work at `now`: Codex says its limit is reached, or a window it
+/// reports (and that hasn't reset since) is full. `None` when it can, or nothing is known.
+pub fn spent(r: &Reading, now: u64) -> Option<String> {
+    if let Some(kind) = &r.limit_reached {
+        return Some(format!("{} says its limit is reached ({kind})", r.agent));
+    }
+    let w = r
+        .windows
+        .iter()
+        .find(|w| w.percent.is_some_and(|p| p >= 100.0))?;
+    let resets = w
+        .resets_at
+        .as_deref()
+        .and_then(parse_utc)
+        .map(|t| format!("; it resets in {}", left(t.saturating_sub(now))))
+        .unwrap_or_default();
+    Some(format!(
+        "{} {} window is {} used{resets}",
+        r.agent,
+        w.labels().1,
+        pct(w.percent.unwrap_or(100.0))
+    ))
+}
+
+/// Used share of a window over which a new worker is warned it may not finish.
 const NEAR: f64 = 80.0;
 
-/// A warning for `reeve run --agent codex` when a Codex window is nearly spent, else `None`.
+fn other(agent: &str) -> &'static str {
+    if agent == "codex" { "claude" } else { "codex" }
+}
+
+/// A warning for a new worker when a window of its harness is nearly spent, else `None`.
 pub fn near_limit(r: &Reading) -> Option<String> {
     let over = over(
         std::slice::from_ref(r),
@@ -334,16 +401,39 @@ pub fn near_limit(r: &Reading) -> Option<String> {
     (!over.is_empty()).then(|| {
         format!(
             "{}: the worker may stop at the limit, which `reeve ls` shows as idle on a usage \
-             limit; `--agent claude` avoids it",
-            over.join(", ")
+             limit; `--agent {}` avoids it",
+            over.join(", "),
+            other(r.agent)
         )
     })
 }
 
-/// [`near_limit`] for Codex now, asked briefly so a start isn't held up.
-pub fn codex_warning() -> Option<String> {
-    let result = codex_query(Duration::from_secs(5)).ok()?;
-    near_limit(&codex_from(&result, crate::msg::now_secs()))
+/// Whether a new worker may start on the harness `r` reads: `Err` when it is spent, else a
+/// warning when it is nearly so.
+pub fn before_start(r: &Reading, now: u64) -> Result<Option<String>, String> {
+    match spent(r, now) {
+        Some(why) => Err(format!(
+            "{why}, so a new {} worker would stop at once; use `--agent {}`, wait for the reset, \
+             or pass --force",
+            r.agent,
+            other(r.agent)
+        )),
+        None => Ok(near_limit(r)),
+    }
+}
+
+/// [`before_start`] for `agent` now; Codex is asked briefly so a start isn't held up, and a
+/// harness whose usage can't be read may start.
+pub fn start_check(agent: Kind) -> Result<Option<String>, String> {
+    let now = crate::msg::now_secs();
+    let r = match agent {
+        Kind::Claude => claude(now),
+        Kind::Codex => match codex_query(Duration::from_secs(5)) {
+            Ok(result) => codex_from(&result, now),
+            Err(_) => return Ok(None),
+        },
+    };
+    before_start(&r, now)
 }
 
 pub fn read(agent: Option<Kind>, now: u64) -> Vec<Reading> {
@@ -378,7 +468,11 @@ fn left(secs: u64) -> String {
 /// One line per agent: `claude  week 89% (resets in 1d4h)  read 2m ago`; a provider shows only
 /// the windows it has.
 pub fn render(r: &Reading, now: u64) -> String {
-    let head = format!("{:<6}  ", r.agent);
+    let head = format!("{:<6}  ", r.agent)
+        + &r.plan
+            .as_ref()
+            .map(|p| format!("{p}  "))
+            .unwrap_or_default();
     if let Some(why) = &r.unknown {
         return format!("{head}unknown: {why}");
     }
@@ -577,6 +671,67 @@ mod tests {
         assert!(w.contains("--agent claude"), "{w}");
         assert!(near_limit(&at(10.0, 95.0)).unwrap().contains("weekly 95%"));
         assert_eq!(near_limit(&Reading::unknown("codex", "s", "x")), None);
+    }
+
+    #[test]
+    fn each_reading_names_its_plan() {
+        let account =
+            json!({"oauthAccount": {"planDisplayName": "Ultra", "organizationType": "claude_max"}});
+        assert_eq!(claude_plan(&account).as_deref(), Some("Ultra"));
+        let older = json!({"oauthAccount": {"organizationType": "claude_max"}});
+        assert_eq!(claude_plan(&older).as_deref(), Some("max"));
+        assert_eq!(claude_plan(&json!({})), None);
+        let mut r = claude_from(&snap(None, Some((81, NOW + 90_000)), NOW), NOW, "s");
+        r.plan = claude_plan(&account);
+        assert_eq!(
+            render(&r, NOW),
+            "claude  Ultra  week 81% (resets in 1d1h)  read now"
+        );
+        let res = json!({"rateLimits": {"planType": "plus",
+            "primary": {"usedPercent": 5, "windowDurationMins": 10080}}});
+        let r = codex_from(&res, NOW);
+        assert_eq!(r.plan.as_deref(), Some("plus"));
+        assert_eq!(render(&r, NOW), "codex   plus  week 5%  read now");
+    }
+
+    #[test]
+    fn a_harness_is_spent_when_a_window_is_full_or_codex_says_its_limit_is_reached() {
+        let at = |five: f64, reached: Value| {
+            codex_from(
+                &json!({"rateLimits": {
+                    "primary": {"usedPercent": five, "windowDurationMins": 300, "resetsAt": NOW + 3600},
+                    "secondary": {"usedPercent": 20, "windowDurationMins": 10080},
+                    "rateLimitReachedType": reached,
+                }}),
+                NOW,
+            )
+        };
+        assert_eq!(spent(&at(99.0, Value::Null), NOW), None);
+        let full = spent(&at(100.0, Value::Null), NOW).unwrap();
+        assert!(full.contains("codex 5-hour window is 100% used"), "{full}");
+        assert!(full.contains("resets in 1h00m"), "{full}");
+        let reached = spent(&at(40.0, json!("rate_limit_reached")), NOW).unwrap();
+        assert!(reached.contains("rate_limit_reached"), "{reached}");
+        let stale_reset = claude_from(&snap(None, Some((100, NOW - 60)), NOW - 7200), NOW, "s");
+        assert_eq!(spent(&stale_reset, NOW), None);
+        let claude_full = claude_from(&snap(None, Some((100, NOW + 60)), NOW), NOW, "s");
+        assert!(
+            spent(&claude_full, NOW)
+                .unwrap()
+                .starts_with("claude weekly window")
+        );
+        assert_eq!(spent(&Reading::unknown("codex", "s", "x"), NOW), None);
+    }
+
+    #[test]
+    fn a_spent_harness_refuses_a_new_worker_and_names_the_other_one() {
+        let claude = |p| claude_from(&snap(None, Some((p, NOW + 60)), NOW), NOW, "s");
+        let refused = before_start(&claude(100), NOW).unwrap_err();
+        assert!(refused.contains("`--agent codex`"), "{refused}");
+        assert!(refused.contains("--force"), "{refused}");
+        let warned = before_start(&claude(85), NOW).unwrap().unwrap();
+        assert!(warned.contains("`--agent codex`"), "{warned}");
+        assert_eq!(before_start(&claude(10), NOW), Ok(None));
     }
 
     #[test]

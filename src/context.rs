@@ -232,6 +232,10 @@ fn hook_with(stdin: impl Read, messages: impl FnOnce(&Value) -> Option<String>) 
         tell_parent(&payload);
         return None;
     }
+    if event == "Stop" {
+        return on_stop(&payload, messages(&payload), || unreported(&payload))
+            .map(|v| v.to_string());
+    }
     if event != "UserPromptSubmit" && event != "PostToolUse" {
         return None;
     }
@@ -263,6 +267,42 @@ fn hook_with(stdin: impl Read, messages: impl FnOnce(&Value) -> Option<String>) 
         .flatten()
         .collect();
     (!parts.is_empty()).then(|| output(event, &parts.join("\n\n")).to_string())
+}
+
+/// What a Stop hook (installed for Codex, which has no Monitor to wake it) answers: unread
+/// messages keep the turn going; so does, once, a named worker's missing report, since a Codex
+/// worker that ends its turn to wait on a job is never woken by the job.
+fn on_stop(
+    payload: &Value,
+    messages: Option<String>,
+    unreported: impl FnOnce() -> Option<(String, PathBuf)>,
+) -> Option<Value> {
+    let reason = match messages {
+        Some(m) => m,
+        None if payload["stop_hook_active"] == true => return None,
+        None => {
+            let (name, report) = unreported()?;
+            format!(
+                "reeve: you are worker {name} and haven't written your report to {}. If the task \
+                 is done, or you can't take it further without the user, write it now. If you \
+                 are waiting on a job (CI, `reeve heavy`, a build), keep this turn going and poll \
+                 it: once your turn ends, only a message wakes you.",
+                report.display()
+            )
+        }
+    };
+    Some(json!({ "decision": "block", "reason": reason }))
+}
+
+/// The named worker this session is, with its report's path, while that report is unwritten.
+/// A worker kept open (a handoff successor, the user's own session) writes none.
+fn unreported(payload: &Value) -> Option<(String, PathBuf)> {
+    use crate::workers;
+    let r = workers::Registry::at(workers::Registry::default_dir().ok()?);
+    let w = workers::caller(&r, &session(payload))?;
+    let report = r.report_path(&w.name);
+    let kept_open = crate::autoclose::keep_open_path(&r, &w.name).exists();
+    (!kept_open && !report.exists()).then_some((w.name, report))
 }
 
 /// A worker's parent hears from its inbox that auto mode denied the worker an action, which
@@ -623,6 +663,24 @@ mod tests {
             Some("Bash(git push origin:*)".into())
         );
         assert_eq!(allow_rule("FOO=1 make"), None);
+    }
+
+    #[test]
+    fn a_stop_shows_unread_messages_and_reminds_a_worker_without_a_report_once() {
+        let stop = |active: bool| json!({ "hook_event_name": "Stop", "stop_hook_active": active });
+        let report = Some(("w".to_string(), PathBuf::from("/r/w.md")));
+        let m = on_stop(&stop(true), Some("reeve: a message".into()), || {
+            report.clone()
+        })
+        .unwrap();
+        assert_eq!(m["decision"], "block");
+        assert_eq!(m["reason"], "reeve: a message");
+        let nudge = on_stop(&stop(false), None, || report.clone()).unwrap();
+        let why = nudge["reason"].as_str().unwrap();
+        assert!(why.contains("worker w") && why.contains("/r/w.md"), "{why}");
+        assert!(why.contains("poll"), "{why}");
+        assert_eq!(on_stop(&stop(true), None, || report.clone()), None);
+        assert_eq!(on_stop(&stop(false), None, || None), None);
     }
 
     fn missing_msg() -> String {
