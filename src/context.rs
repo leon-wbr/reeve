@@ -218,11 +218,15 @@ fn tail_of(path: &Path) -> io::Result<String> {
 /// get in the session's way, so every failure means no output. A session that handed off
 /// passes its prompts on instead (see `handoff::on_prompt`).
 pub fn hook(stdin: impl Read) -> Option<String> {
-    hook_with(stdin, messages)
+    hook_with(stdin, messages, || fs::read_to_string(config_path()?).ok())
 }
 
-/// `hook`, with where the session's messages come from.
-fn hook_with(stdin: impl Read, messages: impl FnOnce(&Value) -> Option<String>) -> Option<String> {
+/// `hook`, with where the session's messages and reeve's config come from.
+fn hook_with(
+    stdin: impl Read,
+    messages: impl FnOnce(&Value) -> Option<String>,
+    config: impl FnOnce() -> Option<String>,
+) -> Option<String> {
     let payload: Value = serde_json::from_reader(stdin).ok()?;
     if let Some(out) = crate::handoff::on_prompt(&payload) {
         return Some(out.to_string());
@@ -243,7 +247,7 @@ fn hook_with(stdin: impl Read, messages: impl FnOnce(&Value) -> Option<String>) 
         let env = |k| std::env::var(k).ok();
         let (tokens, percent) = (env("REEVE_HANDOFF_TOKENS"), env("REEVE_HANDOFF_PERCENT"));
         let read = |p: Option<PathBuf>| fs::read_to_string(p?).ok();
-        let config = read(config_path());
+        let config = config();
         let handoff = env("REEVE_HANDOFF");
         let t = threshold(
             handoff.as_deref(),
@@ -694,7 +698,8 @@ mod tests {
         let filler = r#"{"type":"user","message":{"content":"x"}}"#.repeat(10_000);
         fs::write(&file, [filler, transcript(&[900_000])].join("\n")).unwrap();
         let p = json!({ "hook_event_name": "UserPromptSubmit", "transcript_path": file });
-        let hook = |b: &[u8]| hook_with(b, |_| None);
+        // The user's own config, which may turn handoffs off, stays out of it.
+        let hook = |b: &[u8]| hook_with(b, |_| None, || None);
         let out: Value = serde_json::from_str(&hook(p.to_string().as_bytes()).unwrap()).unwrap();
         assert_eq!(
             out["hookSpecificOutput"]["hookEventName"],
@@ -702,7 +707,7 @@ mod tests {
         );
         assert_eq!(hook(&b"not json"[..]), None);
         // Messages show without a transcript, and beside the context check.
-        let mail = |b: &[u8]| hook_with(b, |_| Some("reeve: a message for you".into()));
+        let mail = |b: &[u8]| hook_with(b, |_| Some("reeve: a message for you".into()), || None);
         let m: Value = serde_json::from_str(&mail(missing_msg().as_bytes()).unwrap()).unwrap();
         assert_eq!(
             m["hookSpecificOutput"]["additionalContext"],
