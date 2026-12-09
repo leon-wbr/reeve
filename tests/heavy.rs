@@ -545,14 +545,18 @@ fn a_long_low_priority_run_leaves_the_slots_to_the_others_and_takes_a_lane_of_it
     let d = tempfile::tempdir().unwrap();
     let state = d.path();
     long_history(state, "sweep");
-    let started = state.join("sweep.started");
     let only = ["--slots", "1", "--express", "0", "--min-free", "0"];
     let sweep = heavy(state, &only)
-        .args(["--priority", "low", "--label", "sweep", "--", "sh", "-c"])
-        .arg(format!("touch {}; sleep 30", started.display()))
+        .args(["--priority", "low", "--label", "sweep", "--", "sleep", "30"])
         .spawn()
         .unwrap();
-    wait_for("the sweep to start", || started.exists());
+    // The runner holds the slot before it starts the command, which background QoS may delay
+    // for seconds on a busy machine.
+    wait_for("the sweep to take its slot", || {
+        stdout(&run(state, &["ls"]))
+            .lines()
+            .any(|l| l.starts_with("running") && l.split_whitespace().nth(1) == Some("sweep"))
+    });
     let check = heavy(state, &only)
         .args(["--label", "check", "--", "true"])
         .stderr(Stdio::piped())
