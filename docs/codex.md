@@ -9,7 +9,7 @@ reeve run --name NAME --cwd DIR --agent codex -- "PROMPT"
 reeve run --name NAME --cwd DIR --agent codex --worktree -- -m gpt-6-astra "PROMPT"
 ```
 
-Everything after `--` goes to codex, the prompt last, as with claude. The worker shows in `reeve ls`, `reeve wait`, `watch`, `report` and `rm` like a Claude one, and gets the same report instructions appended to its prompt.
+Everything after `--` goes to codex, the prompt last, as with claude. The worker shows in `reeve ls`, `watch`, `report` and `rm` like a Claude one, and gets the same report instructions appended to its prompt.
 
 - **Inside Herdr** it gets its own tab labelled NAME, started with `herdr agent start --kind codex`, which runs the interactive `codex`. Herdr's codex integration reports the pane's `agent` as `codex` and its `agent_status` (working, idle, blocked, done), which reeve maps to running, idle and blocked as for claude. That integration's session hook can claim the pane before `herdr agent start` returns, which then says the worker's name no longer owns it; reeve treats that like the timeout a busy launch prompt causes, finds codex in the pane and names it.
 - **Own app server.** The interactive codex runs its turns, hooks and shell commands in a shared app-server daemon, which keeps the environment of whichever codex started it. A later worker's hooks would then see the first worker's `REEVE_WORKER` and pane, take its messages and miss their own. So reeve starts a pane worker with `--no-daemon`, unless its arguments pass `--remote`.
@@ -30,7 +30,7 @@ Everything after `--` goes to codex, the prompt last, as with claude. The worker
 - **Hooks** in `~/.codex/hooks.json` (under `CODEX_HOME` when set), the same format as Claude Code's: `reeve ls --brief` at session start, and `reeve hook context` on prompts, tool calls and Stop. Codex runs a new or changed hook only after the user trusts it in `/hooks`, and reeve doesn't write that trust for them; setup says so.
 - **Skill stub** at `~/.agents/skills/reeve/SKILL.md`, where Codex looks for user skills. Same text as Claude's, pointing at `reeve --skill`.
 - **`--agents-md`** adds the marked reeve block to `~/.codex/AGENTS.md`. When that file links to `~/.claude/CLAUDE.md` and the block is already there, nothing changes.
-- **Rules** in `~/.codex/rules/reeve.rules` let reeve's own bookkeeping commands (`ls`, `wait`, `watch`, `report`, `rm`, `run`, `handoff`, `feedback`, `doctor`, `inbox`, `waiting`, `usage`) run outside the sandbox, which can't write `~/.local/state/reeve`. `reeve heavy` isn't among them, since it runs any command; Codex asks for it as for any other command that needs more than the sandbox.
+- **Rules** in `~/.codex/rules/reeve.rules` let reeve's own bookkeeping commands (`ls`, `watch`, `report`, `rm`, `run`, `handoff`, `feedback`, `doctor`, `inbox`, `waiting`, `usage`) run outside the sandbox, which can't write `~/.local/state/reeve`. `reeve heavy` isn't among them, since it runs any command; Codex asks for it as for any other command that needs more than the sandbox.
 
 `reeve doctor` reports the Codex setup next to Claude's when codex is installed.
 

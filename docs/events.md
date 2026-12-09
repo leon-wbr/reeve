@@ -16,7 +16,7 @@ Every reeve command appends one JSON line to `~/.local/state/reeve/events.jsonl`
 | `ts` | When the command started, in ms since the epoch |
 | `version` | reeve's version |
 | `command` | The subcommand, e.g. `ls`, `heavy`, `sandbox down`; never its arguments |
-| `worker` | The named worker, for `run --name`, `wait`, `report` and `heavy stop` (the one that stopped it) |
+| `worker` | The named worker, for `run --name`, `report` and `heavy stop` (the one that stopped it) |
 | `label` | A heavy command's `--label`, else only its program's name (for `heavy stop`, the stopped run's); or a sandbox name |
 | `exit` | reeve's exit code; missing for a nested `reeve heavy`, which replaces itself with its command |
 | `error` | A fixed kind such as `no_worker`, `worker_gone`, `timeout`, `usage`, `herdr`, `remote_unreachable`, `remote_timeout`, `box_invalid`; never the message |

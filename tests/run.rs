@@ -399,36 +399,6 @@ fn registry(root: &Path, names: &[&str]) {
     std::fs::write(state.join("workers.json"), Value::Array(all).to_string()).unwrap();
 }
 
-#[test]
-fn reeve_pr_opens_the_pr_a_worker_saved_from_its_directory_and_no_shell_sees_the_body() {
-    let (d, _project, elsewhere) = dirs();
-    let root = d.path().canonicalize().unwrap();
-    registry(&root, &["w", "none"]);
-    std::fs::write(
-        root.join("state/reeve/reports/w.pr.md"),
-        "---\ntitle: fix: it\nhead: fix/it\ndraft: true\n---\n\nRuns `gh pr create` $(never).\n",
-    )
-    .unwrap();
-    let o = reeve(&root, &elsewhere, &["pr", "w"]);
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    assert_eq!(
-        read(root.join("gh.log")),
-        format!(
-            "{}\npr create --title fix: it --head fix/it --draft --body-file -\nRuns `gh pr create` $(never).\n",
-            root.display()
-        )
-    );
-    assert!(String::from_utf8_lossy(&o.stdout).contains("/pull/7"));
-
-    let o = reeve(&root, &elsewhere, &["pr", "none"]);
-    assert_eq!(o.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("none saved no PR") && err.contains("none.pr.md"),
-        "{err}"
-    );
-}
-
 fn report(root: &Path, name: &str) {
     std::fs::write(root.join(format!("state/reeve/reports/{name}.md")), "done").unwrap();
 }
@@ -589,11 +559,11 @@ fn a_start_that_fails_leaves_the_worker_gone_with_the_reason() {
     assert!(read(root.join("herdr.log")).contains("tab close t1"));
     assert_eq!(ls_state(&root, &project, "w"), "gone");
 
-    let o = reeve(&root, &project, &["wait", "w"]);
+    let o = reeve(&root, &project, &["watch", "w"]);
     assert_eq!(o.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(err.contains("worker w failed to start: "), "{err}");
-    assert!(err.contains("no shell"), "{err}");
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("w gone: failed to start: "), "{out}");
+    assert!(out.contains("no shell"), "{out}");
 
     let o = reeve(&root, &project, &["rm", "w"]);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
@@ -805,13 +775,10 @@ fn a_codex_worker_that_exits_without_a_report_is_gone_with_how_to_resume_it() {
     let o = reeve(&root, &project, &args);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     started(&root, "cx");
-    let o = reeve(&root, &project, &["wait", "cx", "--timeout", "20"]);
+    let o = reeve(&root, &project, &["watch", "cx"]);
     assert_eq!(o.status.code(), Some(1));
-    let err = String::from_utf8_lossy(&o.stderr);
-    assert!(
-        err.contains("worker cx is gone without writing its report"),
-        "{err}"
-    );
+    let err = String::from_utf8_lossy(&o.stdout);
+    assert!(err.contains("cx gone without a report"), "{err}");
     assert!(
         err.contains("`codex exec resume th-1 \"MESSAGE\"`"),
         "{err}"
@@ -1007,7 +974,7 @@ fn a_worktree_worker_starts_in_its_own_worktree_under_the_main_checkout() {
 
     // Once that worker is gone, a restart under the same name, even from inside the worktree,
     // uses it again.
-    let o = reeve(&root, &project, &["wait", "wt", "--timeout", "20"]);
+    let o = reeve(&root, &project, &["watch", "wt"]);
     assert_eq!(o.status.code(), Some(1));
     let o = reeve(&root, &tree, &args);
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));

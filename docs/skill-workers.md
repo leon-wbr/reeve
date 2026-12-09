@@ -25,8 +25,8 @@ Reports reach your inbox as `NAME done: …`; also follow each with `reeve watch
 - **idle on** a usage limit or API error: nudge it once clear, or restart it.
 - **blocked** (a permission prompt, a question): answer it yourself, as the line says. Approve reads and work within its task; bring the user only deploys, production data changes, force-pushes and anything published.
 
-A **gone** worker stopped without a report. See what it left (`reeve wait NAME` says where), then restart it under its name with where to pick up, or report it lost. `reeve rm NAME` drops it.
+A **gone** worker stopped without a report. See what it left (its watch line says where), then restart it under its name with where to pick up, or report it lost. `reeve rm NAME` drops it.
 
 Workers suit long or parallel work; use a subagent for short work.
 
-A worker opens its PR as a draft (`gh pr create --draft`), done once checks pass; marking it ready waits for the user's OK. Denied, it pushes its branch and saves the PR for `reeve pr NAME` (see its `--help`); other unpublished text goes in its report.
+A worker opens its PR as a draft (`gh pr create --draft`), done once checks pass; marking it ready waits for the user's OK. Denied, it pushes its branch and puts the PR text and any other unpublished text in its report.

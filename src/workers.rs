@@ -1799,30 +1799,6 @@ pub fn ls(
     Ok(out)
 }
 
-/// Fails once the worker is gone or waits for the user, or has sat idle without a report for a
-/// few polls.
-pub fn wait(r: &Registry, name: &str, timeout: Option<u64>) -> io::Result<()> {
-    let deadline = timeout.map(|t| Instant::now() + Duration::from_secs(t));
-    let mut idle = 0;
-    loop {
-        // Read again each time: `reeve start` fills in the handle once the agent is up.
-        let w = r.get(name)?;
-        let s = state(&w);
-        idle = if s == State::Idle { idle + 1 } else { 0 };
-        let fail = |why: &str| Err(io::Error::other(format!("worker {name} {why}")));
-        match s {
-            State::Done => return Ok(()),
-            State::Gone => return fail(&gone_why(&w)),
-            State::Blocked => return fail(&blocked_hint(&w)),
-            _ if idle >= IDLE_POLLS => {
-                return fail("is idle without a report; send it a message, then wait again");
-            }
-            _ if deadline.is_some_and(|d| Instant::now() >= d) => return fail("timed out"),
-            _ => std::thread::sleep(POLL),
-        }
-    }
-}
-
 /// Idle between turns is normal; idle for this many polls in a row means it stopped early.
 const IDLE_POLLS: u32 = 3;
 const POLL: Duration = Duration::from_secs(2);
@@ -1865,13 +1841,6 @@ fn look_where(w: &Worker) -> String {
         (Backend::Bg, Kind::Claude) => format!("`claude logs {}`", w.name),
         (Backend::Bg, Kind::Codex) => crate::setup::tilde(&exec_log(w)),
     }
-}
-
-fn blocked_hint(w: &Worker) -> String {
-    format!(
-        "is waiting for the user, such as a permission prompt; answer it {}",
-        answer_where(w)
-    )
 }
 
 /// The last state `reeve watch` reported for each worker, and how long each has been idle.
@@ -3129,7 +3098,7 @@ mod tests {
             backend: Backend::Pane,
             ..w.clone()
         };
-        assert!(blocked_hint(&pane).contains("in its tab"));
+        assert!(answer_where(&pane).contains("in its tab"));
         assert!(change(&pane, Some(State::Running), State::Gone).contains("codex resume --all"));
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3342,15 +3311,15 @@ mod tests {
     fn a_blocked_worker_says_where_to_answer_it() {
         let r = Registry::at(temp("blocked"));
         let pane = worker(&r, "fix-a", "w1:p2");
-        assert!(blocked_hint(&pane).contains("in its tab"));
+        assert!(answer_where(&pane).contains("in its tab"));
         // A coordinator reads and answers a pane by its id, which `reeve ls` doesn't show.
         assert!(
-            blocked_hint(&pane).contains(
+            answer_where(&pane).contains(
                 "(read it with `herdr pane read w1:p2`, answer with \
                  `herdr pane send-keys w1:p2 enter` or a number key)"
             ),
             "{}",
-            blocked_hint(&pane)
+            answer_where(&pane)
         );
         assert!(
             look_where(&pane).contains("`herdr pane read w1:p2`"),
@@ -3362,7 +3331,7 @@ mod tests {
             handle: "ab12".into(),
             ..pane
         };
-        assert!(blocked_hint(&bg).contains("`claude attach ab12`"));
+        assert!(answer_where(&bg).contains("`claude attach ab12`"));
         let b = brief(&[("fix-a", State::Blocked)], 0);
         assert!(b.contains("fix-a blocked (waiting for the user)"), "{b}");
     }
