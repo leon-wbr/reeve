@@ -1212,6 +1212,7 @@ mod tests {
             "`reeve heavy -- <command>`",
             "Prefer isolation",
             "`--lock KEY`",
+            "reeve heavy stop PID     # the pid ls shows; never kill",
             "`reeve handoff --name NAME --notes FILE`",
             "/goal",
             "--permission-mode auto` after `--`",

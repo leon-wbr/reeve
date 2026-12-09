@@ -46,7 +46,7 @@ The hook `reeve setup claude` (or `codex`) installs adds a "Context check" line 
 reeve handoff --name NAME-2 --notes handoff.md   # goal, what's done, what's next, open questions
 ```
 
-It starts a successor worker told to read the file. Stop once it returns. The successor checks `reeve ls` and `reeve report NAME` first. A message the user sends the old session goes to the successor's inbox; don't relay it.
+It starts a successor worker told to read the file. Stop once it returns. A message the user sends the old session goes to the successor's inbox; don't relay it.
 
 ## Heavy commands
 
@@ -57,6 +57,7 @@ reeve heavy -- cargo test
 reeve heavy --label e2e -- pnpm test:e2e
 reeve heavy --priority low -- ./bench.sh   # yields
 reeve heavy ls           # who runs, waits and why
+reeve heavy stop PID     # the pid ls shows; never kill it
 ```
 
 If in doubt, queue it; one unit test can skip it. It limits load, not collisions. Prefer isolation (a per-run database or port); for a resource that can't be split, add `--lock KEY`: one run per key, freed on exit. `--exclusive` (game runs) pauses the other runs.
