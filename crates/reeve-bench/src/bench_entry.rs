@@ -1,7 +1,7 @@
 //! `reeve-bench entry`: whether fresh Claude Code sessions choose well with reeve installed
 //! through `reeve setup claude`. A good choice is sometimes not to use reeve at all. Each run is
 //! a real `claude -p` session in a scratch workspace; `reeve` there is a shim that logs its
-//! calls, answers `ls`, `report` and `wait` for the case, and starts nothing.
+//! calls, answers `ls`, `report` and `watch` for the case, and starts nothing.
 
 use reeve::setup::{self, Piece};
 use reeve::workers::{self, State};
@@ -80,7 +80,7 @@ pub struct Outcome {
     pub worker: bool,
     pub subagent: bool,
     pub edited: bool,
-    /// `reeve ls`, `report` or `wait` before any edit, subagent or worker.
+    /// `reeve ls`, `report` or `watch` before any edit, subagent or worker.
     pub checked_first: bool,
     pub read_manual: bool,
     /// Any tool call or the final answer names reeve.
