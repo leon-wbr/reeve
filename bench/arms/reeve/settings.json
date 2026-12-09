@@ -56,7 +56,7 @@
       "Bash(reeve wait:*)",
       "Bash(reeve rm:*)",
       "Bash(reeve inbox:*)",
-      "Bash(reeve --skill)"
+      "Bash(reeve --skill:*)"
     ],
     "defaultMode": "auto"
   }

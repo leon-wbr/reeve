@@ -230,23 +230,21 @@ const ALLOWED: [&str; 14] = [
 /// Subcommands an earlier setup wrote rules for and this one takes out again: they are gone.
 const RETIRED: [&str; 3] = ["answer", "ask", "asks"];
 
+/// Also the exact `--skill` rule, which `reeve --skill workers` outgrew.
 fn retired(v: &Value) -> bool {
     v.as_str().is_some_and(|s| {
-        RETIRED
-            .iter()
-            .any(|sub| s == format!("Bash(reeve {sub}:*)"))
+        s == "Bash(reeve --skill)"
+            || RETIRED
+                .iter()
+                .any(|sub| s == format!("Bash(reeve {sub}:*)"))
     })
 }
 
-/// The `permissions.allow` entries setup writes for Claude Code. `reeve --skill` is a flag, so
-/// its rule has no `:*`.
+/// The `permissions.allow` entries setup writes for Claude Code.
 pub fn allow_rules() -> Vec<String> {
     ALLOWED
         .iter()
-        .map(|s| match *s {
-            "--skill" => "Bash(reeve --skill)".to_string(),
-            s => format!("Bash(reeve {s}:*)"),
-        })
+        .map(|s| format!("Bash(reeve {s}:*)"))
         .collect()
 }
 
@@ -1306,7 +1304,7 @@ mod tests {
             assert!(rules.contains(&format!("Bash(reeve {sub}:*)")), "{sub}");
         }
         assert!(!rules.iter().any(|r| r.contains("ask")), "{rules:?}");
-        assert!(rules.contains(&"Bash(reeve --skill)".to_string()));
+        assert!(rules.contains(&"Bash(reeve --skill:*)".to_string()));
         assert!(
             rules
                 .iter()
@@ -1360,6 +1358,7 @@ mod tests {
             for sub in RETIRED {
                 allow.push(json!(format!("Bash(reeve {sub}:*)")));
             }
+            allow.push(json!("Bash(reeve --skill)"));
             s
         };
         let mut s = old();
