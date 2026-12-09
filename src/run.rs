@@ -117,7 +117,7 @@ const CODEX_UNCHECKED: [&str; 2] = ["--dangerously-bypass-approvals-and-sandbox"
 
 /// The first of `args` by which the agent would act on the host without asking first. The
 /// allow rules `reeve setup` writes let an agent run `reeve run` and `reeve handoff` without a
-/// prompt, so these would let it start one that never asks; in a sandbox that is the point.
+/// prompt, so these would let it start one that never asks.
 pub fn unchecked_flag(kind: Kind, args: &[String]) -> Option<String> {
     let mut prev = "";
     for a in args {

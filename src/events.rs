@@ -117,7 +117,7 @@ pub fn actor(var: impl Fn(&str) -> Option<String>) -> (&'static str, Option<&'st
 }
 
 /// Messages carry names and paths, so only a fixed kind is logged.
-const KINDS: [(&str, &str); 17] = [
+const KINDS: &[(&str, &str)] = &[
     ("is unreachable", "remote_unreachable"),
     ("ssh timed out", "remote_timeout"),
     ("box is invalid", "box_invalid"),
