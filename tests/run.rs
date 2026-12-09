@@ -936,7 +936,7 @@ fn a_codex_that_claims_its_pane_before_herdr_is_done_is_found_there_and_named() 
 }
 
 #[test]
-fn codex_without_a_name_runs_in_the_foreground_but_never_in_the_background_or_a_sandbox() {
+fn codex_without_a_name_runs_in_the_foreground_but_never_in_the_background() {
     let (d, project, _elsewhere) = dirs();
     let root = d.path().canonicalize().unwrap();
     let o = reeve(&root, &project, &["run", "--agent", "codex", "--", "hi"]);
@@ -949,8 +949,6 @@ fn codex_without_a_name_runs_in_the_foreground_but_never_in_the_background_or_a_
     );
     assert!(!bg.status.success());
     assert!(String::from_utf8_lossy(&bg.stderr).contains("pass --name"));
-    let sb = ["run", "--agent", "codex", "--sandbox", "--", "hi"];
-    assert!(!reeve(&root, &project, &sb).status.success());
 }
 
 fn commit(project: &Path) {

@@ -14,7 +14,6 @@ mod pr;
 mod push;
 mod remote;
 mod run;
-mod sandbox;
 pub mod sched;
 pub mod setup;
 mod slots;
@@ -26,14 +25,11 @@ mod waiting;
 mod watch;
 pub mod workers;
 
-use clap::parser::ValueSource;
 use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser, Subcommand};
 use events::Event;
-use run::Target;
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Parser)]
 #[command(
@@ -55,7 +51,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Subcommand)]
 enum Top {
-    /// Start an agent: in the foreground or in the background, on the host or in a sandbox
+    /// Start an agent, in the foreground or in the background
     Run {
         /// Start it as a Claude Code background session (`claude --bg`; see `claude agents`).
         /// Refused for a named worker inside Herdr, where it gets its own tab (see --force)
@@ -68,22 +64,18 @@ enum Top {
         /// in its own tab labelled NAME (not focused) inside Herdr and as a background session
         /// otherwise, and is told to write its report
         /// to ~/.local/state/reeve/reports/NAME.md. The last claude argument is its prompt
-        #[arg(long, value_name = "NAME", conflicts_with = "sandbox")]
+        #[arg(long, value_name = "NAME")]
         name: Option<String>,
         /// Run the named worker in a new Herdr tab
         #[arg(long, requires = "name", conflicts_with = "bg")]
         pane: bool,
         /// The agent CLI to run. A codex worker outside Herdr is a detached `codex exec`
-        #[arg(long, value_enum, default_value_t = workers::Kind::Claude, conflicts_with = "sandbox")]
+        #[arg(long, value_enum, default_value_t = workers::Kind::Claude)]
         agent: workers::Kind,
         /// Start the named worker in its own git worktree, REPO/.claude/worktrees/NAME on branch
         /// worktree-NAME, made from HEAD unless it is there already
         #[arg(long, requires = "name")]
         worktree: bool,
-        /// Run it in a sandbox with --dangerously-skip-permissions. Without NAME the sandbox is
-        /// removed when the agent exits; with NAME it is started if needed and kept running
-        #[arg(long, value_name = "NAME", num_args = 0..=1)]
-        sandbox: Option<Option<String>>,
         /// Leave the named worker's tab open when it is done, so you can look at it. By default
         /// reeve closes a done worker after a grace period (REEVE_CLOSE_GRACE, 120 s;
         /// REEVE_AUTO_CLOSE=0 turns it off for everyone), unless it was seen working after it
@@ -98,8 +90,6 @@ enum Top {
         /// sees its backticks, `$` or quotes
         #[arg(long, value_name = "FILE")]
         prompt_file: Option<PathBuf>,
-        #[command(flatten)]
-        opts: sandbox::Opts,
         /// Arguments passed to the agent, its prompt last for a named worker
         #[arg(last = true)]
         args: Vec<String>,
@@ -174,9 +164,6 @@ enum Top {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Manage sandboxes started by `reeve run --sandbox`
-    #[command(subcommand)]
-    Sandbox(Sandbox),
     /// Run a heavy command (build, test suite, install) once a slot is free, so agents queue
     Heavy(heavy::Args),
     /// Sum up the event log: workers, heavy waits and runs, handoffs, errors and who ran reeve
@@ -453,99 +440,11 @@ enum Setup {
     },
 }
 
-#[derive(Subcommand)]
-enum Sandbox {
-    /// Build the sandbox image
-    Build {
-        #[arg(long)]
-        claude_version: Option<String>,
-    },
-    /// List running sandboxes
-    Ls,
-    /// Run a command in a running sandbox, e.g. `-- claude agents`
-    Exec {
-        #[arg(long)]
-        name: String,
-        /// Working dir inside the sandbox [default: the workspace it was started with]
-        #[arg(long)]
-        workspace: Option<PathBuf>,
-        #[arg(last = true, required = true)]
-        cmd: Vec<String>,
-    },
-    /// Remove a sandbox
-    Down {
-        #[arg(long)]
-        name: String,
-    },
-}
-
-const SANDBOX_OPTS: [&str; 7] = [
-    "workspace",
-    "read_only",
-    "state",
-    "env_file",
-    "net",
-    "allow",
-    "claude_version",
-];
-
-/// Whether any sandbox option was given on the command line (not from a default or the env).
-fn sandbox_opts_given(run: &ArgMatches) -> bool {
-    SANDBOX_OPTS
-        .iter()
-        .any(|id| run.value_source(id) == Some(ValueSource::CommandLine))
-}
-
-fn start(
-    bg: bool,
-    sb: Option<Option<String>>,
-    opts: &sandbox::Opts,
-    explicit: bool,
-    args: &[String],
-) -> io::Result<i32> {
-    let target = run::target(sb, bg, std::process::id()).map_err(io::Error::other)?;
-    if explicit && target == Target::Host {
-        return Err(io::Error::other("sandbox options need --sandbox"));
-    }
-    let argv = run::claude_argv(bg, target != Target::Host, args);
-    let code = |s: std::process::ExitStatus| s.code().unwrap_or(1);
-    match target {
-        Target::Host => {
-            host_check(workers::Kind::Claude, args)?;
-            Command::new(&argv[0]).args(&argv[1..]).status().map(code)
-        }
-        Target::Named(name) => {
-            if explicit && sandbox::running(&name) {
-                eprintln!(
-                    "reeve: sandbox {name} is already running; only --workspace is checked, other options stay as they were"
-                );
-            }
-            let cwd = sandbox::ensure(&name, opts)?;
-            sandbox::exec(&name, &cwd, &argv).map(code)
-        }
-        Target::Ephemeral(name) => {
-            // A signal during startup is only recorded; the sandbox is removed once it exists.
-            static STOP: AtomicBool = AtomicBool::new(false);
-            static STARTED: AtomicBool = AtomicBool::new(false);
-            let n = name.clone();
-            let _ = ctrlc::set_handler(move || {
-                STOP.store(true, Ordering::SeqCst);
-                if STARTED.load(Ordering::SeqCst) {
-                    let _ = sandbox::down(&n);
-                    std::process::exit(130);
-                }
-            });
-            let up = sandbox::up(&name, opts);
-            STARTED.store(true, Ordering::SeqCst);
-            if STOP.load(Ordering::SeqCst) {
-                let _ = sandbox::down(&name);
-                return Ok(130);
-            }
-            let status = sandbox::exec(&name, &up?, &argv);
-            let _ = sandbox::down(&name);
-            status.map(code)
-        }
-    }
+fn start(bg: bool, args: &[String]) -> io::Result<i32> {
+    host_check(workers::Kind::Claude, args)?;
+    let argv = run::claude_argv(bg, args);
+    let status = Command::new(&argv[0]).args(&argv[1..]).status()?;
+    Ok(status.code().unwrap_or(1))
 }
 
 /// Refuses to start the agent on the host without its permission checks, or when it isn't there.
@@ -556,7 +455,7 @@ fn host_check(kind: workers::Kind, args: &[String]) -> io::Result<()> {
     run::missing_agent(kind).map_or(Ok(()), |why| Err(io::Error::other(why)))
 }
 
-/// The subcommand path, e.g. `sandbox build`, without any arguments.
+/// The subcommand path, e.g. `heavy ls`, without any arguments.
 fn command_path(mut m: &ArgMatches) -> String {
     let mut parts = vec![];
     while let Some((name, sub)) = m.subcommand() {
@@ -584,15 +483,8 @@ fn log_usage_error(e: &clap::Error) {
 /// The error `reeve ARGS` would exit with before doing anything, if any.
 pub fn usage_error(args: impl IntoIterator<Item = String>) -> Option<String> {
     let argv = std::iter::once("reeve".to_string()).chain(args);
-    match Cli::command().try_get_matches_from(argv) {
-        Err(e) if e.use_stderr() => Some(e.to_string()),
-        Err(_) => None,
-        Ok(m) => {
-            let run = m.subcommand_matches("run")?;
-            (run.get_one::<String>("name").is_some() && sandbox_opts_given(run))
-                .then(|| "reeve: sandbox options need --sandbox".into())
-        }
-    }
+    let e = Cli::command().try_get_matches_from(argv).err()?;
+    e.use_stderr().then(|| e.to_string())
 }
 
 /// A background session in Herdr is out of the user's sight, permission prompts included.
@@ -651,9 +543,6 @@ pub fn main() -> ExitCode {
     });
     let path = command_path(&matches);
     let mut ev = Event::start(if path.is_empty() { "skill" } else { &path });
-    let explicit = matches
-        .subcommand_matches("run")
-        .is_some_and(sandbox_opts_given);
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
     // Runs on every prompt and tool call, so it stays out of the event log.
     if let Some(Top::Hook(Hook::Context)) = cli.command {
@@ -696,7 +585,7 @@ pub fn main() -> ExitCode {
         } => read_prompt(f).map(|p| args.push(p)),
         _ => Ok(()),
     };
-    // Every backend (pane, background session, foreground, sandbox) starts from here.
+    // Every backend (pane, background session, foreground) starts from here.
     let cd = prompt.and_then(|_| match &command {
         Top::Run { cwd: Some(dir), .. } => std::env::set_current_dir(dir)
             .map_err(|e| io::Error::other(format!("--cwd {}: {e}", dir.display()))),
@@ -704,9 +593,6 @@ pub fn main() -> ExitCode {
     });
     let result: io::Result<i32> = match command {
         _ if cd.is_err() => cd.map(|_| 0),
-        Top::Run { name: Some(_), .. } if explicit => {
-            Err(io::Error::other("sandbox options need --sandbox"))
-        }
         Top::Run {
             name: Some(_),
             bg: true,
@@ -770,31 +656,22 @@ pub fn main() -> ExitCode {
         }
         Top::Run {
             agent: workers::Kind::Codex,
-            bg,
-            args,
+            bg: true,
             ..
-        } => match (bg, explicit) {
-            (true, _) => Err(io::Error::other(
-                "codex has no background session of its own; pass --name for a codex worker",
-            )),
-            (_, true) => Err(io::Error::other("sandbox options need --sandbox")),
-            _ => host_check(workers::Kind::Codex, &args).and_then(|_| {
-                Command::new("codex")
-                    .args(&args)
-                    .status()
-                    .map(|s| s.code().unwrap_or(1))
-            }),
-        },
+        } => Err(io::Error::other(
+            "codex has no background session of its own; pass --name for a codex worker",
+        )),
         Top::Run {
-            bg,
-            sandbox,
-            opts,
+            agent: workers::Kind::Codex,
             args,
             ..
-        } => {
-            ev.label = sandbox.clone().flatten();
-            start(bg, sandbox, &opts, explicit, &args)
-        }
+        } => host_check(workers::Kind::Codex, &args).and_then(|_| {
+            Command::new("codex")
+                .args(&args)
+                .status()
+                .map(|s| s.code().unwrap_or(1))
+        }),
+        Top::Run { bg, args, .. } => start(bg, &args),
         Top::Ls { brief: true, .. } => {
             ev.label = Some("brief".into());
             workers()
@@ -941,26 +818,6 @@ pub fn main() -> ExitCode {
                 .and_then(|r| workers::report(&r, &name))
                 .map(|out| print!("{out}"))
                 .map(|_| 0)
-        }
-        Top::Sandbox(Sandbox::Build { claude_version }) => {
-            let v = claude_version.unwrap_or_else(|| sandbox::Opts::default_version().into());
-            sandbox::build(&v).map(|tag| println!("{tag}")).map(|_| 0)
-        }
-        Top::Sandbox(Sandbox::Ls) => sandbox::ls().map(|out| println!("{out}")).map(|_| 0),
-        Top::Sandbox(Sandbox::Exec {
-            name,
-            workspace,
-            cmd,
-        }) => {
-            ev.label = Some(name.clone());
-            workspace
-                .map_or_else(|| sandbox::workspace_of(&name), std::fs::canonicalize)
-                .and_then(|cwd| sandbox::exec(&name, &cwd, &cmd))
-                .map(|s| s.code().unwrap_or(1))
-        }
-        Top::Sandbox(Sandbox::Down { name }) => {
-            ev.label = Some(name.clone());
-            sandbox::down(&name).map(|_| 0)
         }
         Top::Heavy(args) => heavy::main(args, &mut ev, || {
             workers::caller(&workers().ok()?, &workers::Caller::from_env()).map(|w| w.name)
@@ -1135,13 +992,6 @@ fn stats(days: u64, json: bool) -> io::Result<i32> {
 mod tests {
     use super::*;
 
-    fn given(args: &[&str]) -> bool {
-        let m = Cli::command()
-            .try_get_matches_from(["reeve", "run"].iter().chain(args))
-            .unwrap();
-        sandbox_opts_given(m.subcommand_matches("run").unwrap())
-    }
-
     #[test]
     fn usage_errors_are_what_the_real_command_line_rejects() {
         let err = |args: &[&str]| usage_error(args.iter().map(|a| a.to_string()));
@@ -1162,14 +1012,11 @@ mod tests {
         assert_eq!(err(&["--skill"]), None);
         assert_eq!(err(&["--help"]), None);
         assert_eq!(err(&["heavy", "--", "npm", "test", "--", "-x"]), None);
-        assert_eq!(
-            err(&["run", "--name", "x", "--workspace", "rw", "--", "hi"]),
-            Some("reeve: sandbox options need --sandbox".into())
-        );
+        assert!(err(&["run", "--sandbox", "--", "hi"]).is_some());
     }
 
     #[test]
-    fn pane_needs_a_name_and_named_workers_stay_out_of_sandboxes() {
+    fn pane_needs_a_name() {
         let parse = |args: &[&str]| {
             Cli::try_parse_from(["reeve", "run"].iter().chain(args).chain(&["--", "go"])).is_ok()
         };
@@ -1177,11 +1024,9 @@ mod tests {
         assert!(parse(&["--name", "x", "--bg"]));
         assert!(!parse(&["--pane"]));
         assert!(!parse(&["--name", "x", "--pane", "--bg"]));
-        assert!(!parse(&["--name", "x", "--sandbox", "sb"]));
         assert!(parse(&["--name", "x", "--agent", "codex", "--worktree"]));
         assert!(!parse(&["--agent", "gemini"]));
         assert!(!parse(&["--worktree"]));
-        assert!(!parse(&["--agent", "codex", "--sandbox", "sb"]));
     }
 
     #[test]
@@ -1243,12 +1088,7 @@ mod tests {
                 .lines()
                 .all(|l| !l.starts_with("reeve run --name") || !l.contains("--bg"))
         );
-        for part in [
-            "Handoffs",
-            "Sandbox",
-            "reeve feedback",
-            "When reeve gets in the way",
-        ] {
+        for part in ["Handoffs", "reeve feedback", "When reeve gets in the way"] {
             assert!(SKILL.contains(part), "{part}");
         }
         let lower = SKILL.to_lowercase();
@@ -1290,22 +1130,5 @@ mod tests {
         assert!(!parse(&[
             "--name", "next", "--notes", "n.md", "--pane", "--bg"
         ]));
-    }
-
-    #[test]
-    fn every_sandbox_option_counts_when_given_even_at_its_default() {
-        assert!(!given(&["--bg", "--", "-p", "hi"]));
-        assert!(!given(&["--sandbox", "x"]));
-        for opt in [
-            &["--workspace", "."][..],
-            &["--ro", "/a"],
-            &["--state", "/s"],
-            &["--env-file", "/e"],
-            &["--net", "restricted"],
-            &["--allow", "x.dev"],
-            &["--claude-version", "2.0.0"],
-        ] {
-            assert!(given(opt), "{opt:?}");
-        }
     }
 }

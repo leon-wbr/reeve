@@ -13,11 +13,11 @@ pub struct Event {
     /// ms since the epoch, when the command started.
     pub ts: u64,
     pub version: String,
-    /// The subcommand path, e.g. `ls` or `sandbox build`; never its arguments.
+    /// The subcommand path, e.g. `ls` or `heavy ls`; never its arguments.
     pub command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
-    /// A heavy command's `--label` or program name, or a sandbox name.
+    /// A heavy command's `--label` or program name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// Missing when reeve replaced itself with the command (a nested `reeve heavy`).
@@ -117,7 +117,7 @@ pub fn actor(var: impl Fn(&str) -> Option<String>) -> (&'static str, Option<&'st
 }
 
 /// Messages carry names and paths, so only a fixed kind is logged.
-const KINDS: [(&str, &str); 23] = [
+const KINDS: [(&str, &str); 17] = [
     ("is unreachable", "remote_unreachable"),
     ("ssh timed out", "remote_timeout"),
     ("box is invalid", "box_invalid"),
@@ -132,15 +132,9 @@ const KINDS: [(&str, &str); 23] = [
     ("is waiting for the user", "worker_blocked"),
     ("has no report yet", "no_report"),
     ("timed out", "timeout"),
-    ("need --sandbox", "usage"),
-    ("needs --sandbox", "usage"),
     ("nothing to run", "usage"),
-    ("no sandbox env file", "no_env_file"),
-    ("firewall", "firewall"),
-    ("is not a reeve sandbox", "no_sandbox"),
     ("claude --bg", "claude_start"),
     ("herdr", "herdr"),
-    ("docker", "docker"),
 ];
 
 pub fn error_kind(e: &io::Error) -> String {
@@ -309,7 +303,6 @@ mod tests {
         );
         assert_eq!(kind("worker x timed out"), "timeout");
         assert_eq!(kind("worker x has no report yet (running)"), "no_report");
-        assert_eq!(kind("sandbox options need --sandbox"), "usage");
         assert_eq!(kind("something new at /secret/path"), "other");
         assert_eq!(
             error_kind(&io::Error::from(io::ErrorKind::PermissionDenied)),

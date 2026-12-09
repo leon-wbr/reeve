@@ -21,7 +21,7 @@ Everything after `--` goes to codex, the prompt last, as with claude. The worker
 
 `reeve run --name` checks the usage of the harness it starts (see `reeve usage`): it warns when a window is over 80% spent, and refuses, naming the other `--agent`, when a window is full or Codex says its limit is reached (`rateLimitReachedType`), as a worker that hits the limit stops. `--force` starts it anyway.
 
-`--agent codex` doesn't combine with `--sandbox` (the container image has claude only) or with `--bg` outside a named worker.
+`--agent codex` doesn't combine with `--bg` outside a named worker.
 
 ## Codex as the main session
 

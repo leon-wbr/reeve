@@ -732,7 +732,7 @@ fn herdr_error_code(err: &str) -> Option<String> {
 
 pub fn bg_argv(claude: &[String], prompt: &str) -> Vec<String> {
     let args: Vec<String> = claude.iter().cloned().chain([prompt.into()]).collect();
-    crate::run::claude_argv(true, false, &args)
+    crate::run::claude_argv(true, &args)
 }
 
 /// From `claude --bg`'s "backgrounded · <id> · <name>" line.
