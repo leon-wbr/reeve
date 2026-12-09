@@ -1226,3 +1226,14 @@ fn a_low_priority_command_runs_ten_nicer_than_its_runner() {
         .collect();
     assert_eq!(n[0], (n[1] + 10).min(19), "{n:?}");
 }
+
+/// Background QoS, as `taskpolicy -b`: on 1 Dec 2026 four multi-threaded runs held the load at 30
+/// on 10 cores and froze the UI. The scheduler shows such a process at priority 4.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_low_priority_command_and_its_children_get_background_qos_on_macos() {
+    let d = tempfile::tempdir().unwrap();
+    let script = "echo $(ps -o pri= -p $$) $(sh -c 'ps -o pri= -p $$')";
+    let o = run(d.path(), &["--priority", "low", "--", "sh", "-c", script]);
+    assert_eq!(stdout(&o).trim(), "4 4");
+}

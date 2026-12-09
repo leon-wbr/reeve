@@ -1601,11 +1601,14 @@ fn run(
         if let Some(key) = &key {
             key.inherit();
         }
-        // A run nobody waits on yields the CPU to the others and to the terminal.
+        // A run nobody waits on yields the CPU to the others and to the terminal; on macOS it also
+        // gets background QoS, as under `taskpolicy -b`, which keeps the UI responsive.
         if slot.entry.priority == Priority::Low {
             unsafe {
                 c.pre_exec(|| {
                     libc::nice(LOW_NICE);
+                    #[cfg(target_os = "macos")]
+                    libc::setpriority(libc::PRIO_DARWIN_PROCESS, 0, libc::PRIO_DARWIN_BG);
                     Ok(())
                 });
             }
