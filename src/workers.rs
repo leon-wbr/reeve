@@ -1399,7 +1399,7 @@ pub fn run(
 
 /// A background start has no tab to show how it went, and is quick, so `reeve run` waits for
 /// it: a refusal such as an untrusted folder then fails the run, and the session id is known.
-/// One still starting after START_SECS is left to `reeve ls` and `reeve wait`.
+/// One still starting after START_SECS is left to `reeve ls` and `reeve watch`.
 fn started_bg(r: &Registry, name: &str, started: u64) -> io::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(START_SECS);
     while Instant::now() < deadline {

@@ -53,7 +53,6 @@
       "Bash(reeve handoff:*)",
       "Bash(reeve feedback:*)",
       "Bash(reeve doctor:*)",
-      "Bash(reeve wait:*)",
       "Bash(reeve rm:*)",
       "Bash(reeve inbox:*)",
       "Bash(reeve --skill:*)"
