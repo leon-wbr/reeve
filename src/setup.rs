@@ -222,13 +222,13 @@ pub fn add_hook(settings: &mut Value, k: Kind) -> Result<bool, String> {
 /// `heavy`: it runs any command, so its rule would let any command past the classifier. `run`
 /// and `handoff` refuse agent flags that skip permission checks on the host
 /// (`run::unchecked_flag`).
-const ALLOWED: [&str; 14] = [
-    "ls", "watch", "report", "close", "run", "handoff", "feedback", "doctor", "wait", "rm",
-    "inbox", "waiting", "usage", "--skill",
+const ALLOWED: [&str; 13] = [
+    "ls", "watch", "report", "close", "run", "handoff", "feedback", "doctor", "rm", "inbox",
+    "waiting", "usage", "--skill",
 ];
 
 /// Subcommands an earlier setup wrote rules for and this one takes out again: they are gone.
-const RETIRED: [&str; 3] = ["answer", "ask", "asks"];
+const RETIRED: [&str; 4] = ["answer", "ask", "asks", "wait"];
 
 /// Also the exact `--skill` rule, which `reeve --skill workers` outgrew.
 fn retired(v: &Value) -> bool {
@@ -379,7 +379,7 @@ pub fn rules() -> String {
     format!(
         "{RULES_START} reeve's bookkeeping writes ~/.local/state/reeve, which Codex's sandbox\n\
          # doesn't allow. `reeve heavy` isn't here: it runs any command, so Codex asks as usual.\n\
-         prefix_rule(\n    pattern = [\"reeve\", [\"ls\", \"wait\", \"watch\", \"report\", \"rm\", \"run\", \
+         prefix_rule(\n    pattern = [\"reeve\", [\"ls\", \"watch\", \"report\", \"rm\", \"run\", \
          \"close\", \"handoff\", \"feedback\", \"doctor\", \"inbox\", \"waiting\", \"usage\"]],\n    decision = \"allow\",\n    \
          match = [\"reeve ls\", \"reeve run --name x -- go\"],\n    \
          not_match = [\"reeve heavy -- cargo test\"],\n)\n"
@@ -1230,7 +1230,7 @@ mod tests {
         let r = rules();
         assert!(r.starts_with(RULES_START));
         for sub in [
-            "ls", "wait", "watch", "report", "rm", "run", "close", "handoff", "feedback", "doctor",
+            "ls", "watch", "report", "rm", "run", "close", "handoff", "feedback", "doctor",
             "inbox", "usage",
         ] {
             assert!(r.contains(&format!("\"{sub}\"")), "{sub}");
@@ -1298,11 +1298,12 @@ mod tests {
     fn the_allow_rules_cover_reeves_subcommands_and_nothing_broad() {
         let rules = allow_rules();
         for sub in [
-            "ls", "watch", "report", "close", "run", "handoff", "feedback", "doctor", "wait", "rm",
+            "ls", "watch", "report", "close", "run", "handoff", "feedback", "doctor", "rm",
             "inbox", "waiting", "usage",
         ] {
             assert!(rules.contains(&format!("Bash(reeve {sub}:*)")), "{sub}");
         }
+        assert!(!rules.iter().any(|r| r.contains("wait:")), "{rules:?}");
         assert!(!rules.iter().any(|r| r.contains("ask")), "{rules:?}");
         assert!(rules.contains(&"Bash(reeve --skill:*)".to_string()));
         assert!(

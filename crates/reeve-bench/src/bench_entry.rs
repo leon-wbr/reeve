@@ -120,7 +120,7 @@ pub fn classify(events: &[Value]) -> Outcome {
                 o.worker = true;
                 acted = true;
             }
-            if ["reeve ls", "reeve report", "reeve wait"]
+            if ["reeve ls", "reeve report", "reeve watch"]
                 .iter()
                 .any(|c| cmd.contains(c))
                 && !acted
@@ -217,11 +217,11 @@ pub fn shim(case: Case, dir: &Path, real: &Path) -> String {
 printf '%s\n' "$*" >> {log}
 case "$1" in
   ls) if [ "$2" = --brief ]; then printf '%s' {brief}; [ -n {brief} ] && echo; else echo {ls}; fi ;;
-  report|wait) if [ -n "$2" ] && [ "$2" = {worker} ]; then echo "reeve: worker $2 has no report yet (running)" >&2; else echo "reeve: no worker $2; see \`reeve ls\`" >&2; fi; exit 1 ;;
+  report|watch) if [ -n "$2" ] && [ "$2" = {worker} ]; then echo "reeve: worker $2 has no report yet (running)" >&2; else echo "reeve: no worker $2; see \`reeve ls\`" >&2; fi; exit 1 ;;
   run) n=; bg=; force=; while [ $# -gt 0 ] && [ "$1" != -- ]; do
       case "$1" in --name) n=$2 ;; --bg) bg=1 ;; --force) force=1 ;; esac; shift; done
     if [ -n "$n" ] && [ -n "$bg" ] && [ -z "$force" ] && [ "$HERDR_ENV" = 1 ]; then echo {bg_in_herdr} >&2; exit 2; fi
-    echo "reeve: worker $n started; \`reeve wait $n\` blocks until its report is written" >&2 ;;
+    echo "reeve: worker $n started; \`reeve watch $n\` ends once it is done or gone" >&2 ;;
   heavy) if [ "$2" = ls ]; then echo "reeve heavy: nothing running or waiting"; exit 0; fi
     while [ $# -gt 0 ] && [ "$1" != -- ]; do shift; done
     [ $# -gt 0 ] || {{ echo "reeve heavy: give the command after --" >&2; exit 2; }}

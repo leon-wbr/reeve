@@ -10,7 +10,6 @@ mod heavy;
 mod inbox;
 pub mod mem;
 mod msg;
-mod pr;
 mod push;
 mod remote;
 mod run;
@@ -116,13 +115,6 @@ enum Top {
         #[arg(long, conflicts_with = "brief")]
         all: bool,
     },
-    /// Block until a named worker has written its report
-    Wait {
-        name: String,
-        /// Give up after this many seconds
-        #[arg(long)]
-        timeout: Option<u64>,
-    },
     /// Print a line on stdout each time a named worker is done, blocked or gone, or has sat idle
     /// without a report and without a `reeve heavy` job or background task of its own for
     /// --stall minutes, for Claude Code's Monitor tool or a background shell. Without names it
@@ -144,11 +136,6 @@ enum Top {
     },
     /// Print a named worker's report
     Report { name: String },
-    /// Open the PR a worker saved because it couldn't: `gh pr create` from NAME.pr.md, next to
-    /// its report, run in its directory. The file is `title:`, `head:` and optionally `base:`,
-    /// `repo:` and `draft: true` lines between two `---` lines, then the body. Values are YAML
-    /// scalars: plain, 'single-quoted' ('' for a quote) or "double-quoted" (backslash escapes)
-    Pr { name: String },
     /// Hand off to a successor: write a handoff file from your notes and the named workers, and
     /// start the successor as a named worker told to read it, kept open as with --keep-open.
     /// Stop once it returns
@@ -882,12 +869,6 @@ pub fn main() -> ExitCode {
             })
             .map(|out| println!("{}", out.join("\n")))
             .map(|_| 0),
-        Top::Wait { name, timeout } => {
-            ev.worker = Some(name.clone());
-            workers()
-                .and_then(|r| workers::wait(&r, &name, timeout))
-                .map(|_| 0)
-        }
         Top::Watch {
             names,
             stall,
@@ -938,10 +919,6 @@ pub fn main() -> ExitCode {
             window,
             ..
         }) => usage::main(agent, json, &max, window),
-        Top::Pr { name } => {
-            ev.worker = Some(name.clone());
-            workers().and_then(|r| pr::open(&r, &name))
-        }
         Top::Report { name } => {
             ev.worker = Some(name.clone());
             workers()
@@ -1238,7 +1215,6 @@ mod tests {
             "reeve close",
             "reeve report",
             "reeve rm NAME",
-            "`reeve pr NAME`",
             "gh pr create --draft",
             "--cwd DIR",
             "-- --model sonnet \"",

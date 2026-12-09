@@ -77,10 +77,10 @@ fn without_a_label_heavy_logs_only_the_program_name() {
 #[test]
 fn a_failed_command_logs_its_error_kind_and_nothing_else_of_the_message() {
     let d = tempfile::tempdir().unwrap();
-    let o = run(d.path(), &["wait", "nobody"]);
+    let o = run(d.path(), &["report", "nobody"]);
     assert!(!o.status.success());
     let e = last(d.path());
-    assert_eq!(e["command"], "wait");
+    assert_eq!(e["command"], "report");
     assert_eq!(e["worker"], "nobody");
     assert_eq!(e["exit"], 1);
     assert_eq!(e["error"], "no_worker");
@@ -170,7 +170,7 @@ fn stats_sums_up_the_log() {
     let d = tempfile::tempdir().unwrap();
     run(d.path(), &["heavy", "--", "true"]);
     run(d.path(), &["heavy", "--", "true"]);
-    run(d.path(), &["wait", "nobody"]);
+    run(d.path(), &["report", "nobody"]);
     reeve(d.path(), &["ls"])
         .env("CLAUDECODE", "1")
         .output()

@@ -27,8 +27,8 @@ pub fn doc(notes: &str, workers: &[(Worker, (State, bool))]) -> String {
     if older > 0 {
         d += &format!("- {older} older finished workers: `reeve ls --all`\n");
     }
-    d += "\nThey keep running without the previous session. `reeve ls` shows them, `reeve wait NAME` \
-          blocks until one has written its report and `reeve report NAME` prints it. Don't restart \
+    d += "\nThey keep running without the previous session. `reeve ls` shows them, `reeve watch NAME` \
+          ends once one is done or gone and `reeve report NAME` prints its report. Don't restart \
           a worker that is still running.\n";
     d
 }
@@ -505,7 +505,7 @@ mod tests {
         assert!(d.starts_with("Goal: ship it.\n"));
         assert!(d.contains("- fix-a: running, report at /st/reports/fix-a.md"));
         assert!(d.contains("- fix-b: done, report at /st/reports/fix-b.md"));
-        assert!(d.contains("reeve wait"));
+        assert!(d.contains("reeve watch NAME"));
         assert!(d.contains("reeve report"));
     }
 
