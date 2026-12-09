@@ -43,14 +43,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
     args_conflicts_with_subcommands = true
 )]
 struct Cli {
-    /// Print the manual for agents: what reeve offers and when each part helps
-    #[arg(long, exclusive = true)]
-    skill: bool,
+    /// Print the manual for agents: what reeve offers and when each part helps; `workers` prints
+    /// the part on named workers
+    #[arg(long, exclusive = true, value_name = "PART", value_parser = ["workers"])]
+    skill: Option<Option<String>>,
     #[command(subcommand)]
     command: Option<Top>,
 }
 
 pub const SKILL: &str = include_str!("../docs/skill.md");
+pub const SKILL_WORKERS: &str = include_str!("../docs/skill-workers.md");
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Subcommand)]
@@ -650,7 +652,12 @@ pub fn main() -> ExitCode {
         e.exit()
     });
     let path = command_path(&matches);
-    let mut ev = Event::start(if path.is_empty() { "skill" } else { &path });
+    let workers_part = matches.get_one::<String>("skill").is_some();
+    let mut ev = Event::start(match (path.is_empty(), workers_part) {
+        (false, _) => &path,
+        (true, true) => "skill workers",
+        (true, false) => "skill",
+    });
     let explicit = matches
         .subcommand_matches("run")
         .is_some_and(sandbox_opts_given);
@@ -683,7 +690,7 @@ pub fn main() -> ExitCode {
     }
     let workers = || workers::Registry::default_dir().map(workers::Registry::at);
     let Some(mut command) = cli.command else {
-        print!("{SKILL}");
+        print!("{}", if workers_part { SKILL_WORKERS } else { SKILL });
         ev.finish(0, None);
         events::log(&ev);
         return ExitCode::SUCCESS;
@@ -1195,9 +1202,36 @@ mod tests {
         ]));
     }
 
+    /// Claude's tokenizer reads about 2.6 characters of the manual to a token.
+    fn tokens(text: &str) -> usize {
+        text.len() * 10 / 26
+    }
+
     #[test]
-    fn the_manual_for_agents_stays_under_1200_tokens() {
-        assert!(SKILL.len() / 4 <= 1300, "about {} tokens", SKILL.len() / 4);
+    fn the_manual_for_agents_stays_short() {
+        assert!(tokens(SKILL) <= 950, "about {} tokens", tokens(SKILL));
+        assert!(
+            tokens(SKILL_WORKERS) <= 1100,
+            "about {} tokens",
+            tokens(SKILL_WORKERS)
+        );
+        for part in [
+            "`reeve heavy -- <command>`",
+            "Prefer isolation",
+            "`--lock KEY`",
+            "reeve heavy stop PID     # the pid ls shows; never kill",
+            "`reeve handoff --name NAME --notes FILE`",
+            "Context check",
+            "`reeve setup claude` (or `codex`)",
+            "`reeve --skill workers`",
+            "`reeve report NAME`",
+            "Monitor tool",
+            "Handoffs",
+            "reeve feedback",
+            "When reeve gets in the way",
+        ] {
+            assert!(SKILL.contains(part), "{part}");
+        }
         for part in [
             "reeve run --name",
             "reeve ls",
@@ -1209,23 +1243,15 @@ mod tests {
             "--cwd DIR",
             "-- --model sonnet \"",
             "`--prompt-file` (`-`: stdin)",
-            "`reeve heavy -- <command>`",
-            "Prefer isolation",
-            "`--lock KEY`",
-            "reeve heavy stop PID     # the pid ls shows; never kill",
-            "`reeve handoff --name NAME --notes FILE`",
             "/goal",
             "--permission-mode auto` after `--`",
             "blocked",
-            "Context check",
             "reeve waiting",
             "reeve usage",
             "Inside Herdr each worker gets its own tab",
             "not Herdr's agent commands",
-            "(`--bg`, for that case only)",
             "idle** without a report",
             "reeve watch fix-flaky",
-            "`--force` skips reeve's safety checks",
             "Monitor tool",
             "waits on its own background job",
             "stuck on a prompt can show as idle",
@@ -1233,32 +1259,26 @@ mod tests {
             "Approve reads and work within its task",
             "deploys, production data changes, force-pushes and anything published",
             "`--agent codex`",
-            "`--worktree`",
-            "`reeve setup claude` (or `codex`)",
         ] {
-            assert!(SKILL.contains(part), "{part}");
+            assert!(SKILL_WORKERS.contains(part), "{part}");
         }
-        assert!(
-            SKILL
-                .lines()
-                .all(|l| !l.starts_with("reeve run --name") || !l.contains("--bg"))
-        );
-        for part in [
-            "Handoffs",
-            "Sandbox",
-            "reeve feedback",
-            "When reeve gets in the way",
-        ] {
-            assert!(SKILL.contains(part), "{part}");
+        for text in [SKILL, SKILL_WORKERS] {
+            assert!(!text.contains("--bg") && !text.contains("Sandbox"));
+            let lower = text.to_lowercase();
+            assert!(!lower.contains("must") && !lower.contains("instead of the agent tool"));
         }
-        let lower = SKILL.to_lowercase();
-        assert!(!lower.contains("must") && !lower.contains("instead of the agent tool"));
     }
 
     #[test]
     fn skill_stands_alone_and_bare_reeve_shows_help() {
-        assert!(Cli::try_parse_from(["reeve", "--skill"]).unwrap().skill);
+        assert_eq!(
+            Cli::try_parse_from(["reeve", "--skill"]).unwrap().skill,
+            Some(None)
+        );
+        let workers = Cli::try_parse_from(["reeve", "--skill", "workers"]).unwrap();
+        assert_eq!(workers.skill, Some(Some("workers".into())));
         assert!(Cli::try_parse_from(["reeve", "--skill", "ls"]).is_err());
+        assert!(Cli::try_parse_from(["reeve", "--skill", "workers", "ls"]).is_err());
         assert!(Cli::try_parse_from(["reeve"]).is_err());
         assert!(Cli::try_parse_from(["reeve", "setup", "claude", "--check", "--remove"]).is_err());
     }
