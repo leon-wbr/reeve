@@ -1235,11 +1235,14 @@ mod tests {
             "Approve reads and work within its task",
             "deploys, production data changes, force-pushes and anything published",
             "`--agent codex`",
+            "`--worktree`",
+            "`reeve run --sandbox",
+            "`reeve send NAME@REMOTE",
         ] {
             assert!(SKILL_WORKERS.contains(part), "{part}");
         }
         for text in [SKILL, SKILL_WORKERS] {
-            assert!(!text.contains("--bg") && !text.contains("Sandbox"));
+            assert!(!text.contains("--bg"));
             let lower = text.to_lowercase();
             assert!(!lower.contains("must") && !lower.contains("instead of the agent tool"));
         }

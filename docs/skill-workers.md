@@ -15,7 +15,8 @@ reeve report fix-flaky   # the report
 reeve close fix-flaky    # closes it now, with its clean pushed worktree
 ```
 
-The last argument after `--` is the prompt, after agent flags; put one with backticks, `$` or quotes in a `--prompt-file` (`-`: stdin). `--agent codex` runs Codex.
+The last argument after `--` is the prompt, after agent flags; put one with backticks, `$` or quotes in a `--prompt-file` (`-`: stdin). `--worktree` gives it its own git worktree; `--agent codex` runs Codex.
+`reeve run --sandbox [NAME] -- ARGS` runs Claude Code in Docker with `--dangerously-skip-permissions`. `reeve send NAME@REMOTE "TEXT"` reaches another machine.
 For unattended work with a clear end, start the prompt with `/goal` and pass `--permission-mode auto` after `--`; name the check; a model runs it each turn.
 
 Reports reach your inbox as `NAME done: …`; also follow each with `reeve watch NAME...`: in Claude Code the Monitor tool with `timeout_ms` 1800000, re-armed; elsewhere a background shell. It prints only what needs you and exits once each is done or gone; don't poll. Act on each line:
