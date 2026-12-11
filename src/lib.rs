@@ -1,3 +1,4 @@
+pub mod agents;
 mod autoclose;
 mod background;
 mod build_info;

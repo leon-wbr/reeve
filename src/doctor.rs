@@ -423,15 +423,11 @@ pub fn main(version: &str) -> io::Result<i32> {
         ),
     });
 
-    for (name, required) in [
-        ("claude", true),
-        ("codex", false),
-        ("opencode", false),
-        ("pi", false),
-    ] {
-        let v = first_line(Command::new(name).arg("--version"));
-        checks.extend(agent_check(name, v.as_deref(), required));
-        if name == "codex" && v.is_some() {
+    for kind in Kind::ALL {
+        let caps = kind.agent().caps();
+        let v = first_line(Command::new(caps.bin).arg("--version"));
+        checks.extend(agent_check(caps.bin, v.as_deref(), caps.doctor_required));
+        if kind == Kind::Codex && v.is_some() {
             let codex =
                 setup::Paths::of(Kind::Codex).and_then(|p| setup::check(&p, version, false));
             checks.push(match codex {

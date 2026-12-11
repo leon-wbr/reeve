@@ -45,14 +45,22 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// Every agent reeve can run, in `reeve run --agent` order.
+    pub const ALL: [Kind; 4] = [Kind::Claude, Kind::Codex, Kind::OpenCode, Kind::Pi];
+
+    /// The agent this kind runs, with its facts and launch behaviour.
+    pub fn agent(self) -> &'static dyn crate::agents::Agent {
+        match self {
+            Kind::Claude => &crate::agents::claude::AGENT,
+            Kind::Codex => &crate::agents::codex::AGENT,
+            Kind::OpenCode => &crate::agents::opencode::AGENT,
+            Kind::Pi => &crate::agents::pi::AGENT,
+        }
+    }
+
     /// The CLI's executable, which is also Herdr's name for the agent.
     pub fn bin(self) -> &'static str {
-        match self {
-            Kind::Claude => "claude",
-            Kind::Codex => "codex",
-            Kind::OpenCode => "opencode",
-            Kind::Pi => "pi",
-        }
+        self.agent().caps().bin
     }
 
     fn is_claude(&self) -> bool {
@@ -68,13 +76,17 @@ impl Kind {
         }
     }
 
-    /// Variables by which the other agent would mistake this one for its own session.
-    fn foreign_env(self) -> &'static [&'static str] {
-        match self {
-            Kind::Claude => &["CODEX_THREAD_ID", "CODEX_SESSION_ID"],
-            Kind::Codex => &["CLAUDECODE"],
-            Kind::OpenCode | Kind::Pi => &["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID"],
+    /// The other agents' own markers, in `ALL` order, once each.
+    pub(crate) fn foreign_env(self) -> Vec<&'static str> {
+        let mut foreign = vec![];
+        for kind in Kind::ALL.into_iter().filter(|k| *k != self) {
+            for e in kind.agent().caps().own_env {
+                if !foreign.contains(e) {
+                    foreign.push(e);
+                }
+            }
         }
+        foreign
     }
 }
 
@@ -1091,7 +1103,8 @@ fn wait_for_agent(w: &Worker) -> io::Result<()> {
 /// itself for its starter's session: the other agent's, and the starter's Herdr pane.
 pub fn worker_command(bin: &str, kind: Kind, name: &str) -> Command {
     let mut cmd = Command::new(bin);
-    for k in kind.foreign_env().iter().chain(&["HERDR_PANE_ID"]) {
+    let foreign = kind.foreign_env();
+    for k in foreign.iter().chain(&["HERDR_PANE_ID"]) {
         cmd.env_remove(k);
     }
     cmd.env(WORKER_ENV, name);
@@ -1335,25 +1348,8 @@ pub fn wake_due(woken: Option<&str>, newest: &str, needs: impl FnOnce() -> bool)
     woken != Some(newest) && needs()
 }
 
-/// What a wake types into a `kind` pane for its unread `msgs`: Codex gets [`WAKE_PROMPT`], which
-/// its prompt hook answers with the messages. OpenCode and Pi run no hook, so they get the
-/// messages themselves, one line.
-pub fn wake_text(kind: Kind, msgs: &[Value]) -> Option<String> {
-    match kind {
-        Kind::Claude => None,
-        Kind::Codex => Some(WAKE_PROMPT.into()),
-        Kind::OpenCode | Kind::Pi => (!msgs.is_empty()).then(|| {
-            msgs.iter()
-                .map(crate::inbox::line)
-                .collect::<Vec<_>>()
-                .join("  ")
-        }),
-    }
-}
-
-/// Types [`wake_text`] into `w`'s pane when [`wake_due`], for `reeve send` and for the
-/// follower that catches a message sent while the worker was busy; says whether it did. The
-/// messages it typed in whole are read.
+/// Types the agent's wake text into `w`'s pane when [`wake_due`], for `reeve send` and the
+/// follower; says whether it did. Messages typed in whole are read.
 pub fn wake(w: &Worker, newest: &str) -> bool {
     let marker = w.report.with_extension("woken");
     let woken = fs::read_to_string(&marker).ok();
@@ -1366,7 +1362,7 @@ pub fn wake(w: &Worker, newest: &str) -> bool {
         return false;
     };
     let msgs = crate::inbox::for_worker(&store, &w.name, now());
-    let Some(text) = wake_text(w.agent, &msgs) else {
+    let Some(text) = w.agent.agent().wake_text(&msgs) else {
         return false;
     };
     if stdout("herdr", ["pane", "run", &w.handle, &text]).is_err() {
@@ -2694,24 +2690,6 @@ mod tests {
         assert!(wake_due(Some("m1"), "m2", || true));
         assert!(!wake_due(Some("m2"), "m2", || panic!("probed")));
         assert!(!wake_due(None, "m1", || false));
-    }
-
-    #[test]
-    fn a_pane_without_hooks_gets_its_own_messages_typed_in_and_codex_the_prompt_its_hook_answers() {
-        let m = |id: &str, body: &str| serde_json::json!({ "id": id, "from": "boss", "to": "x", "body": body });
-        let ms = [m("m1", "rebase\nthen push"), m("m2", "and stop")];
-        assert_eq!(wake_text(Kind::Codex, &ms).as_deref(), Some(WAKE_PROMPT));
-        assert_eq!(wake_text(Kind::Claude, &ms), None);
-        for k in [Kind::OpenCode, Kind::Pi] {
-            let t = wake_text(k, &ms).unwrap();
-            assert!(
-                t.contains("message m1 from boss: rebase ⏎ then push"),
-                "{t}"
-            );
-            assert!(t.contains("message m2 from boss: and stop"), "{t}");
-            assert!(!t.contains('\n') && !t.contains("reeve inbox"), "{t}");
-            assert_eq!(wake_text(k, &[]), None);
-        }
     }
 
     #[test]

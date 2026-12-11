@@ -29,7 +29,7 @@ impl Install {
                     .map(String::from)
                     .to_vec();
             }
-            Install::Native => vec!["claude", "update"],
+            Install::Native => vec![Kind::Claude.agent().caps().bin, "update"],
         };
         words.into_iter().map(String::from).collect()
     }
@@ -68,16 +68,6 @@ fn verify(
     Err(fix.join(" "))
 }
 
-/// The npm package of each CLI.
-fn package(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Claude => "@anthropic-ai/claude-code",
-        Kind::Codex => "@openai/codex",
-        Kind::OpenCode => "opencode-ai",
-        Kind::Pi => "@earendil-works/pi-coding-agent",
-    }
-}
-
 /// The directory right after `marker` in `path`, e.g. the cask in `.../Caskroom/codex/0.1/...`.
 fn after<'a>(path: &'a str, marker: &str) -> Option<&'a str> {
     let rest = &path[path.find(marker)? + marker.len()..];
@@ -87,21 +77,24 @@ fn after<'a>(path: &'a str, marker: &str) -> Option<&'a str> {
 /// The install behind an executable's resolved path, or None when reeve doesn't know it.
 pub fn detect(kind: Kind, resolved: &Path) -> Option<Install> {
     let p = resolved.to_string_lossy();
+    let caps = kind.agent().caps();
     if let Some(c) = after(&p, "/Caskroom/") {
         return Some(Install::BrewCask(c.into()));
     }
     if let Some(f) = after(&p, "/Cellar/") {
         return Some(Install::BrewFormula(f.into()));
     }
-    if p.contains(&format!("/node_modules/{}/", package(kind))) {
+    if p.contains(&format!("/node_modules/{}/", caps.package)) {
         // Claude Code's old local install lives in npm's layout under ~/.claude/local.
-        return Some(if kind == Kind::Claude && p.contains("/.claude/local/") {
+        return Some(if caps.native_local.is_some_and(|m| p.contains(m)) {
             Install::Native
         } else {
-            Install::Npm(package(kind))
+            Install::Npm(caps.package)
         });
     }
-    (kind == Kind::Claude && p.contains("/share/claude/versions/")).then_some(Install::Native)
+    caps.native_share
+        .filter(|m| p.contains(m))
+        .map(|_| Install::Native)
 }
 
 /// Names of the workers of this agent that are still starting; an upgrade would pull the
@@ -344,8 +337,8 @@ pub fn main(dry_run: bool) -> io::Result<i32> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut code = 0;
-    for kind in [Kind::Claude, Kind::Codex, Kind::OpenCode, Kind::Pi] {
-        let bin = kind.bin();
+    for kind in Kind::ALL {
+        let bin = kind.agent().caps().bin;
         let Some(exe) = crate::run::on_path(bin) else {
             println!("{bin}: not on PATH, skipped");
             continue;

@@ -116,7 +116,7 @@ pub fn on_path(bin: &str) -> Option<PathBuf> {
 
 /// Why reeve can't start `kind` on the host, if it can't.
 pub fn missing_agent(kind: Kind) -> Option<String> {
-    let bin = kind.bin();
+    let bin = kind.agent().caps().bin;
     on_path(bin).is_none().then(|| {
         format!(
             "{bin} isn't on PATH, so reeve can't start it; install it, and `reeve doctor` checks the install"
@@ -135,28 +135,15 @@ pub fn launch_line(kind: Kind, dirs: &[&Path]) -> String {
     let key = format!(
         r#"[ -n "$OPENROUTER_API_KEY" ] || export OPENROUTER_API_KEY="$(security find-generic-password -s {KEYCHAIN_SERVICE} -w 2>/dev/null)""#
     );
-    if kind != Kind::OpenCode || dirs.is_empty() {
-        return key;
+    match kind.agent().launch_extra(dirs) {
+        Some(extra) => format!("{key}; {extra}"),
+        None => key,
     }
-    let allow: serde_json::Map<_, _> = dirs
-        .iter()
-        .map(|d| (format!("{}/*", d.display()), "allow".into()))
-        .collect();
-    let perm = serde_json::json!({ "external_directory": allow }).to_string();
-    format!(
-        "{key}; export OPENCODE_PERMISSION='{}'",
-        perm.replace('\'', r"'\''")
-    )
 }
 
 /// The agent's own check that it has an OpenRouter key, when it is to run an OpenRouter model.
 pub fn key_probe(kind: Kind, flags: &[String]) -> Option<&'static [&'static str]> {
-    crate::workers::model(kind, flags).filter(|m| m.starts_with("openrouter/"))?;
-    match kind {
-        Kind::OpenCode => Some(&["opencode", "models", "openrouter"]),
-        Kind::Pi => Some(&["pi", "auth", "check", "--provider", "openrouter"]),
-        Kind::Claude | Kind::Codex => None,
-    }
+    kind.agent().key_probe(flags)
 }
 
 pub fn no_key(kind: Kind) -> String {
@@ -183,45 +170,18 @@ pub fn missing_key(kind: Kind, flags: &[String]) -> Option<String> {
     (!set && !keychain() && !ok(probe)).then(|| no_key(kind))
 }
 
-/// Claude flags that skip its permission prompts, or pre-approve tools or settings that do.
-const CLAUDE_UNCHECKED: [&str; 5] = [
-    "--dangerously-skip-permissions",
-    "--allow-dangerously-skip-permissions",
-    "--allowedTools",
-    "--allowed-tools",
-    "--settings",
-];
-
-/// Codex flags that drop its approvals or its sandbox.
-const CODEX_UNCHECKED: [&str; 2] = ["--dangerously-bypass-approvals-and-sandbox", "--yolo"];
-
 /// The first of `args` by which the agent would act on the host without asking first. The
 /// allow rules `reeve setup` writes let an agent run `reeve run` and `reeve handoff` without a
 /// prompt, so these would let it start one that never asks; in a sandbox that is the point.
 pub fn unchecked_flag(kind: Kind, args: &[String]) -> Option<String> {
+    let agent = kind.agent();
     let mut prev = "";
     for a in args {
         let (flag, value) = match a.split_once('=') {
             Some((f, v)) if f.starts_with('-') => (f, Some(v)),
             _ => (a.as_str(), None),
         };
-        let unchecked = match kind {
-            Kind::Claude => {
-                CLAUDE_UNCHECKED.contains(&flag)
-                    || flag == "--permission-mode" && value == Some("bypassPermissions")
-                    || prev == "--permission-mode" && a == "bypassPermissions"
-            }
-            Kind::OpenCode => flag == "--auto",
-            Kind::Pi => false,
-            Kind::Codex => {
-                CODEX_UNCHECKED.contains(&flag)
-                    || ["-s", "--sandbox", "-c", "--config"].contains(&flag)
-                        && value.is_some_and(|v| v.contains("danger-full-access"))
-                    || ["-s", "--sandbox", "-c", "--config"].contains(&prev)
-                        && a.contains("danger-full-access")
-            }
-        };
-        if unchecked {
+        if agent.refuses_flag(flag, value, prev, a) {
             return Some(match prev {
                 p if !a.starts_with('-') => format!("{p} {a}"),
                 _ => a.clone(),
@@ -239,44 +199,13 @@ pub fn unchecked_refusal(flag: &str) -> String {
     )
 }
 
-/// `reeve run`'s flags that the agent doesn't take itself: put after `--`, they would reach the
-/// agent and stop it at start.
-fn reeve_only(kind: Kind) -> &'static [&'static str] {
-    match kind {
-        Kind::Claude => &["--cwd", "--name", "--pane", "--keep-open", "--force"],
-        Kind::Codex => &[
-            "--cwd",
-            "--name",
-            "--pane",
-            "--keep-open",
-            "--force",
-            "--agent",
-            "--bg",
-        ],
-        // Both take their own --agent or --name.
-        Kind::OpenCode => &[
-            "--cwd",
-            "--name",
-            "--pane",
-            "--keep-open",
-            "--force",
-            "--bg",
-        ],
-        Kind::Pi => &[
-            "--cwd",
-            "--pane",
-            "--keep-open",
-            "--force",
-            "--agent",
-            "--bg",
-        ],
-    }
-}
-
+/// The first of `args` that is reeve's own flag the agent doesn't take itself: put after
+/// `--`, it would reach the agent and stop it at start.
 pub fn own_flag(kind: Kind, args: &[String]) -> Option<String> {
+    let caps = kind.agent().caps();
     args.iter()
         .map(|a| a.split_once('=').map_or(a.as_str(), |(f, _)| f))
-        .find(|f| reeve_only(kind).contains(f))
+        .find(|f| caps.refuses_own_flag(f))
         .map(String::from)
 }
 
@@ -291,7 +220,7 @@ pub fn claude_argv(bg: bool, sandboxed: bool, args: &[String]) -> Vec<String> {
         .into_iter()
         .filter(|(on, _)| *on)
         .map(|(_, f)| f.to_string());
-    std::iter::once("claude".to_string())
+    std::iter::once(Kind::Claude.agent().caps().bin.to_string())
         .chain(flags)
         .chain(args.iter().cloned())
         .collect()
