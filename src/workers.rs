@@ -39,6 +39,9 @@ pub enum Kind {
     #[default]
     Claude,
     Codex,
+    #[value(name = "opencode")]
+    OpenCode,
+    Pi,
 }
 
 impl Kind {
@@ -47,6 +50,8 @@ impl Kind {
         match self {
             Kind::Claude => "claude",
             Kind::Codex => "codex",
+            Kind::OpenCode => "opencode",
+            Kind::Pi => "pi",
         }
     }
 
@@ -68,6 +73,7 @@ impl Kind {
         match self {
             Kind::Claude => &["CODEX_THREAD_ID", "CODEX_SESSION_ID"],
             Kind::Codex => &["CLAUDECODE"],
+            Kind::OpenCode | Kind::Pi => &["CLAUDECODE", "CODEX_THREAD_ID", "CODEX_SESSION_ID"],
         }
     }
 }
@@ -316,11 +322,25 @@ impl Registry {
     }
 
     pub fn all(&self) -> io::Result<Vec<Worker>> {
-        match fs::read_to_string(self.file()) {
-            Ok(s) => serde_json::from_str(&s).map_err(io::Error::other),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec![]),
-            Err(e) => Err(e),
+        self.load().map(|(known, _)| known)
+    }
+
+    /// The workers this reeve can read, and the entries it can't, such as one of an agent a
+    /// newer reeve added: those are skipped, and kept as they are when the registry is rewritten.
+    fn load(&self) -> io::Result<(Vec<Worker>, Vec<Value>)> {
+        let raw: Vec<Value> = match fs::read_to_string(self.file()) {
+            Ok(s) => serde_json::from_str(&s).map_err(io::Error::other)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+            Err(e) => return Err(e),
+        };
+        let (mut known, mut other) = (vec![], vec![]);
+        for v in raw {
+            match Worker::deserialize(&v) {
+                Ok(w) => known.push(w),
+                Err(_) => other.push(v),
+            }
         }
+        Ok((known, other))
     }
 
     pub fn get(&self, name: &str) -> io::Result<Worker> {
@@ -367,8 +387,14 @@ impl Registry {
         fs::create_dir_all(&self.dir)?;
         let lock = File::create(self.dir.join("workers.lock"))?;
         lock.lock()?;
-        let mut all = self.all()?;
+        let (mut all, other) = self.load()?;
         f(&mut all);
+        let all: Vec<Value> = all
+            .iter()
+            .map(serde_json::to_value)
+            .chain(other.into_iter().map(Ok))
+            .collect::<Result<_, _>>()
+            .map_err(io::Error::other)?;
         let tmp = self
             .dir
             .join(format!("workers.json.{}", std::process::id()));
@@ -522,10 +548,46 @@ pub fn agent_args(
     inbox: Option<&Path>,
     flags: &[String],
 ) -> Vec<String> {
+    let flags = with_model(kind, flags).into_iter();
     match kind {
-        Kind::Claude => claude_args(name, report, flags),
-        Kind::Codex => codex_args(report, inbox, flags),
+        Kind::Claude => claude_args(name, report, &flags.collect::<Vec<_>>()),
+        Kind::Codex => codex_args(report, inbox, &flags.collect::<Vec<_>>()),
+        // OpenCode's TUI takes its first message as --prompt; a positional is a project dir.
+        Kind::OpenCode => flags.chain(["--prompt".into()]).collect(),
+        Kind::Pi => flags.chain(["--name".into(), name.into()]).collect(),
     }
+}
+
+/// What an OpenCode or Pi worker runs unless its flags pick a model: one of OpenRouter's free
+/// models that both agents' catalogs know. OpenRouter's `/api/v1/models`, filtered to a price
+/// of 0, lists the current ones.
+pub const FREE_MODEL: &str = "openrouter/nvidia/nemotron-3-ultra-550b-a55b:free";
+
+/// The model an OpenCode or Pi worker runs: the one its flags give, else [`FREE_MODEL`]. None
+/// for the agents whose own default reeve keeps.
+pub fn model(kind: Kind, flags: &[String]) -> Option<&str> {
+    matches!(kind, Kind::OpenCode | Kind::Pi).then(|| given_model(flags).unwrap_or(FREE_MODEL))
+}
+
+/// `flags`, with `--model` [`FREE_MODEL`] for an OpenCode or Pi worker whose flags pick none.
+pub fn with_model(kind: Kind, flags: &[String]) -> Vec<String> {
+    let free = (model(kind, &[]).is_some() && given_model(flags).is_none())
+        .then(|| ["--model".to_string(), FREE_MODEL.into()]);
+    flags
+        .iter()
+        .cloned()
+        .chain(free.into_iter().flatten())
+        .collect()
+}
+
+fn given_model(flags: &[String]) -> Option<&str> {
+    flags
+        .iter()
+        .enumerate()
+        .find_map(|(i, a)| match a.as_str() {
+            "-m" | "--model" => flags.get(i + 1).map(String::as_str),
+            a => a.strip_prefix("--model=").or(a.strip_prefix("-m=")),
+        })
 }
 
 /// Flags by which codex's own arguments already choose a sandbox.
@@ -946,6 +1008,16 @@ fn open_tab(name: &str, cwd: &Path) -> io::Result<(String, String, Option<String
 /// showing the trust dialog, and the result says so.
 fn start_pane(w: &Worker, tab: &str, args: &[String]) -> io::Result<bool> {
     let (name, pane, kind) = (&w.name[..], &w.handle[..], w.agent);
+    if matches!(kind, Kind::OpenCode | Kind::Pi) {
+        let state = w.report.parent().and_then(Path::parent);
+        let inbox = crate::msg::home().ok();
+        let dirs: Vec<&Path> = state.into_iter().chain(inbox.as_deref()).collect();
+        let line = crate::run::launch_line(kind, &dirs);
+        if let Err(e) = stdout("herdr", ["pane", "run", pane, &line]) {
+            let _ = herdr(["tab", "close", tab]);
+            return Err(e);
+        }
+    }
     let start = |args: &[String]| {
         let once = || herdr(pane_start_args(name, pane, kind, args));
         let mut started = once();
@@ -1239,7 +1311,7 @@ pub fn agent(w: &Worker) -> Agent {
             let p = probe("claude", ["agents", "--json"]);
             bg_agent(p.as_deref().map_err(|e| e.as_str()), &w.handle)
         }
-        (Backend::Bg, Kind::Codex) => {
+        (Backend::Bg, _) => {
             let p = probe("ps", ["-o", "command=", "-p", &w.handle]);
             exec_agent(p.as_deref().map_err(|e| e.as_str()))
         }
@@ -1250,15 +1322,16 @@ pub fn agent(w: &Worker) -> Agent {
 pub const WAKE_PROMPT: &str =
     "reeve: a message arrived for you; act on it (`reeve inbox` lists it if it isn't shown)";
 
-/// Whether a message to `w` needs a prompt typed in: a Codex pane at its prompt runs no hook,
-/// and has no Monitor, until something is typed there. Claude's Monitor wakes it by itself.
+/// Whether a message to `w` needs a prompt typed in: a Codex, OpenCode or Pi pane at its prompt
+/// runs no hook, and has no Monitor, until something is typed there. Claude's Monitor wakes it
+/// by itself.
 pub fn needs_wake(w: &Worker, a: Agent) -> bool {
-    w.agent == Kind::Codex && w.backend == Backend::Pane && a == Agent::Idle
+    w.agent != Kind::Claude && w.backend == Backend::Pane && a == Agent::Idle
 }
 
 /// Types [`WAKE_PROMPT`] into `w`'s pane when [`needs_wake`]; says whether it did.
 pub fn wake(w: &Worker) -> bool {
-    w.agent == Kind::Codex
+    w.agent != Kind::Claude
         && needs_wake(w, agent(w))
         && stdout("herdr", ["pane", "run", &w.handle, WAKE_PROMPT]).is_ok()
 }
@@ -1268,7 +1341,7 @@ fn stop_hint(w: &Worker) -> String {
     match (w.backend, w.agent) {
         (Backend::Pane, _) => format!("close pane {}", w.handle),
         (Backend::Bg, Kind::Claude) => format!("`claude rm {}`", w.handle),
-        (Backend::Bg, Kind::Codex) => format!("`kill {}`", w.handle),
+        (Backend::Bg, _) => format!("`kill {}`", w.handle),
     }
 }
 
@@ -1293,6 +1366,14 @@ pub fn run(
     }
     if let Some(f) = crate::run::own_flag(kind, flags) {
         return Err(io::Error::other(crate::run::own_refusal(&f)));
+    }
+    if backend == Backend::Bg && matches!(kind, Kind::OpenCode | Kind::Pi) {
+        return Err(io::Error::other(format!(
+            "a {kind} worker runs in a Herdr pane; start it from inside Herdr"
+        )));
+    }
+    if let Some(why) = crate::run::missing_key(kind, flags) {
+        return Err(io::Error::other(why));
     }
     // A pane's shell finds the agent itself, and Herdr says so when it can't.
     if let Some(why) = (backend == Backend::Bg)
@@ -1337,7 +1418,7 @@ pub fn run(
             let file = reports.join(format!("{name}.prompt.md"));
             let own = match kind {
                 Kind::Codex => own_server(&own),
-                Kind::Claude => own,
+                _ => own,
             };
             pane_argv(kind, &own, &prompt, &file)
                 .map_err(io::Error::other)
@@ -1451,7 +1532,7 @@ pub fn start(r: &Registry, name: &str, tab: Option<&str>, argv: &[String]) -> io
         }),
         (Backend::Pane, _, None) => Err(io::Error::other("a pane worker needs --tab")),
         (Backend::Bg, Kind::Claude, _) => start_bg(name, argv),
-        (Backend::Bg, Kind::Codex, _) => start_exec(name, argv, &exec_log(&w)),
+        (Backend::Bg, _, _) => start_exec(name, argv, &exec_log(&w)),
     };
     r.set(name, w.started, |w| {
         w.starting = false;
@@ -1597,8 +1678,8 @@ pub(crate) fn states(all: &[Worker]) -> Vec<(State, bool)> {
                         });
                         pane_listed(p.as_deref(), &w.handle, kind, w.terminal.as_deref())
                     }
-                    (Backend::Bg, Kind::Codex) => agent(w),
                     (Backend::Bg, Kind::Claude) => bg_in(claude_list(&mut claude), &w.handle),
+                    (Backend::Bg, _) => agent(w),
                 };
                 if w.agent == Kind::Claude {
                     let m = mismatch(a, named_in(claude_list(&mut claude), &w.name));
@@ -1753,10 +1834,18 @@ pub fn ls(
         .max()
         .unwrap_or(0)
         .max(8);
+    let agent_w = all
+        .iter()
+        .map(|w| w.agent.bin().len())
+        .chain(extra.iter().map(|x| x.agent.len()))
+        .max()
+        .unwrap_or(0)
+        .max(6);
     let mut out = format!(
-        "{:width$}  {:state_w$}  AGENT   BACKEND  AGE  {}CWD",
+        "{:width$}  {:state_w$}  {:agent_w$}  BACKEND  AGE  {}CWD",
         "NAME",
         "STATE",
+        "AGENT",
         if any { "UNREAD  " } else { "" }
     );
     for (w, state) in all.iter().zip(states) {
@@ -1765,7 +1854,7 @@ pub fn ls(
             Backend::Bg => "bg",
         };
         out += &format!(
-            "\n{:width$}  {:state_w$}  {:6}  {backend:7}  {:>3}  {}{}",
+            "\n{:width$}  {:state_w$}  {:agent_w$}  {backend:7}  {:>3}  {}{}",
             w.name,
             state.to_string(),
             w.agent.bin(),
@@ -1779,7 +1868,7 @@ pub fn ls(
     }
     for x in extra {
         out += &format!(
-            "\n{:width$}  {:state_w$}  {:6}  {:7}  {:>3}  {}{}",
+            "\n{:width$}  {:state_w$}  {:agent_w$}  {:7}  {:>3}  {}{}",
             x.name,
             x.state,
             x.agent,
@@ -1815,7 +1904,7 @@ pub(crate) fn answer_where(w: &Worker) -> String {
             format!("from `claude agents`, where it is named {}", w.name)
         }
         (Backend::Bg, Kind::Claude) => format!("with `claude attach {}`", w.handle),
-        (Backend::Bg, Kind::Codex) => format!("with {}", resume_hint(w)),
+        (Backend::Bg, _) => format!("with {}", resume_hint(w)),
     }
 }
 
@@ -1827,7 +1916,9 @@ fn left_where(w: &Worker) -> String {
             w.name
         ),
         (Backend::Pane, Kind::Codex) => "`codex resume --all` finds its session".into(),
-        (Backend::Bg, Kind::Codex) => format!(
+        (Backend::Pane, Kind::OpenCode) => "`opencode session list` finds its session".into(),
+        (Backend::Pane, Kind::Pi) => "`pi --resume` in its folder finds its session".into(),
+        (Backend::Bg, _) => format!(
             "see {}; {} continues it",
             crate::setup::tilde(&exec_log(w)),
             resume_hint(w)
@@ -1839,7 +1930,7 @@ fn look_where(w: &Worker) -> String {
     match (w.backend, w.agent) {
         (Backend::Pane, _) => format!("its tab (`herdr pane read {}`)", w.handle),
         (Backend::Bg, Kind::Claude) => format!("`claude logs {}`", w.name),
-        (Backend::Bg, Kind::Codex) => crate::setup::tilde(&exec_log(w)),
+        (Backend::Bg, _) => crate::setup::tilde(&exec_log(w)),
     }
 }
 
@@ -2106,7 +2197,7 @@ pub fn close_cmd(w: &Worker) -> (&'static str, Vec<String>) {
     let (cmd, args): (_, &[&str]) = match (w.backend, w.agent) {
         (Backend::Pane, _) => ("herdr", &["pane", "close"]),
         (Backend::Bg, Kind::Claude) => ("claude", &["stop"]),
-        (Backend::Bg, Kind::Codex) => ("kill", &[]),
+        (Backend::Bg, _) => ("kill", &[]),
     };
     let args = args.iter().map(|a| a.to_string());
     (cmd, args.chain([w.handle.clone()]).collect())
@@ -2603,7 +2694,28 @@ mod tests {
         r.put(w.clone()).unwrap();
         let raw = fs::read_to_string(dir.join("workers.json")).unwrap();
         assert!(raw.contains(r#""agent": "codex""#), "{raw}");
+        assert_eq!(r.all().unwrap(), [w.clone()]);
+        w.agent = Kind::OpenCode;
+        r.put(w.clone()).unwrap();
+        let raw = fs::read_to_string(dir.join("workers.json")).unwrap();
+        assert!(raw.contains(r#""agent": "opencode""#), "{raw}");
         assert_eq!(r.all().unwrap(), [w]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_worker_of_an_agent_this_reeve_doesnt_know_is_skipped_and_kept() {
+        let dir = temp("unknown-agent");
+        let r = Registry::at(dir.clone());
+        fs::create_dir_all(&dir).unwrap();
+        let future = r#"{"name":"g","backend":"pane","agent":"gemini","cwd":"/w","started":1,"report":"/r.md","handle":"p"}"#;
+        fs::write(dir.join("workers.json"), format!("[{future}]")).unwrap();
+        assert_eq!(r.all().unwrap(), []);
+        let w = worker(&r, "x", "w1:p1");
+        r.put(w.clone()).unwrap();
+        assert_eq!(r.all().unwrap(), [w]);
+        let raw = fs::read_to_string(dir.join("workers.json")).unwrap();
+        assert!(raw.contains(r#""agent": "gemini""#), "{raw}");
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -3025,6 +3137,61 @@ mod tests {
             agent_args(Kind::Claude, "x", report, inbox, &[]),
             claude_args("x", report, &[])
         );
+    }
+
+    #[test]
+    fn opencode_and_pi_run_a_free_openrouter_model_unless_given_one() {
+        let report = Path::new("/st/reports/x.md");
+        let m = FREE_MODEL;
+        let args = |k, f: &[&str]| agent_args(k, "x", report, None, &s(f));
+        assert_eq!(args(Kind::OpenCode, &[]), s(&["--model", m, "--prompt"]));
+        assert_eq!(
+            args(Kind::OpenCode, &["-m", "openrouter/a:free"]),
+            s(&["-m", "openrouter/a:free", "--prompt"])
+        );
+        assert_eq!(args(Kind::Pi, &[]), s(&["--model", m, "--name", "x"]));
+        assert_eq!(
+            args(Kind::Pi, &["--model=o/b"]),
+            s(&["--model=o/b", "--name", "x"])
+        );
+        assert_eq!(model(Kind::Pi, &s(&["--model", "o/b"])), Some("o/b"));
+        assert_eq!(model(Kind::OpenCode, &[]), Some(m));
+        assert_eq!(model(Kind::Claude, &[]), None);
+        let argv = pane_argv(Kind::OpenCode, &args(Kind::OpenCode, &[]), "go", report).unwrap();
+        assert_eq!(argv[argv.len() - 2..], s(&["--prompt", "go"]));
+    }
+
+    #[test]
+    fn opencode_and_pi_panes_follow_herdrs_status_under_their_own_names() {
+        let pane = |agent: &str, status: &str| {
+            format!(
+                r#"{{"result":{{"pane":{{"agent":"{agent}","agent_status":"{status}","terminal_id":"t"}}}}}}"#
+            )
+        };
+        let a = |out: String, k| pane_agent(Ok(&out), k, Some("t"));
+        assert_eq!(
+            a(pane("opencode", "working"), Kind::OpenCode),
+            Agent::Working
+        );
+        assert_eq!(a(pane("opencode", "done"), Kind::OpenCode), Agent::Idle);
+        assert_eq!(a(pane("pi", "blocked"), Kind::Pi), Agent::Blocked);
+        assert_eq!(a(pane("pi", "idle"), Kind::OpenCode), Agent::Absent);
+        assert_eq!(
+            pane_start_args("x", "p", Kind::OpenCode, &s(&["go"]))[4],
+            "opencode"
+        );
+        assert_eq!(pane_start_args("x", "p", Kind::Pi, &s(&["go"]))[4], "pi");
+    }
+
+    #[test]
+    fn an_idle_opencode_or_pi_pane_needs_a_prompt_typed_in_for_a_message() {
+        let r = Registry::at(temp("wake-oc"));
+        let mut w = worker(&r, "x", "w1:p1");
+        for k in [Kind::OpenCode, Kind::Pi] {
+            w.agent = k;
+            assert!(needs_wake(&w, Agent::Idle));
+            assert!(!needs_wake(&w, Agent::Working));
+        }
     }
 
     #[test]

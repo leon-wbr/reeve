@@ -423,7 +423,12 @@ pub fn main(version: &str) -> io::Result<i32> {
         ),
     });
 
-    for (name, required) in [("claude", true), ("codex", false)] {
+    for (name, required) in [
+        ("claude", true),
+        ("codex", false),
+        ("opencode", false),
+        ("pi", false),
+    ] {
         let v = first_line(Command::new(name).arg("--version"));
         checks.extend(agent_check(name, v.as_deref(), required));
         if name == "codex" && v.is_some() {

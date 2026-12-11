@@ -124,6 +124,65 @@ pub fn missing_agent(kind: Kind) -> Option<String> {
     })
 }
 
+/// The Keychain item (service name) an OpenCode or Pi worker's shell reads its OpenRouter key
+/// from when `OPENROUTER_API_KEY` isn't set.
+pub const KEYCHAIN_SERVICE: &str = "openrouter-api-key";
+
+/// Run by the worker's own shell before the agent, so reeve never holds the key. OpenCode asks
+/// before it touches a file outside its folder, so it is also allowed `dirs` (reeve's state dir
+/// and inbox), through the `OPENCODE_PERMISSION` it merges into its config.
+pub fn launch_line(kind: Kind, dirs: &[&Path]) -> String {
+    let key = format!(
+        r#"[ -n "$OPENROUTER_API_KEY" ] || export OPENROUTER_API_KEY="$(security find-generic-password -s {KEYCHAIN_SERVICE} -w 2>/dev/null)""#
+    );
+    if kind != Kind::OpenCode || dirs.is_empty() {
+        return key;
+    }
+    let allow: serde_json::Map<_, _> = dirs
+        .iter()
+        .map(|d| (format!("{}/*", d.display()), "allow".into()))
+        .collect();
+    let perm = serde_json::json!({ "external_directory": allow }).to_string();
+    format!(
+        "{key}; export OPENCODE_PERMISSION='{}'",
+        perm.replace('\'', r"'\''")
+    )
+}
+
+/// The agent's own check that it has an OpenRouter key, when it is to run an OpenRouter model.
+pub fn key_probe(kind: Kind, flags: &[String]) -> Option<&'static [&'static str]> {
+    crate::workers::model(kind, flags).filter(|m| m.starts_with("openrouter/"))?;
+    match kind {
+        Kind::OpenCode => Some(&["opencode", "models", "openrouter"]),
+        Kind::Pi => Some(&["pi", "auth", "check", "--provider", "openrouter"]),
+        Kind::Claude | Kind::Codex => None,
+    }
+}
+
+pub fn no_key(kind: Kind) -> String {
+    format!(
+        "{kind} has no OpenRouter key, so its worker would stop at its first turn: set OPENROUTER_API_KEY, or add the key to the Keychain as `{KEYCHAIN_SERVICE}` (README, \"OpenCode and Pi workers\")"
+    )
+}
+
+/// Why an OpenCode or Pi worker on an OpenRouter model can't start: no key in the environment,
+/// none in the Keychain (checked without reading it) and none the agent stored itself.
+pub fn missing_key(kind: Kind, flags: &[String]) -> Option<String> {
+    let probe = key_probe(kind, flags)?;
+    let ok = |argv: &[&str]| {
+        Command::new(argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    let set = std::env::var_os("OPENROUTER_API_KEY").is_some_and(|v| !v.is_empty());
+    let keychain = || ok(&["security", "find-generic-password", "-s", KEYCHAIN_SERVICE]);
+    (!set && !keychain() && !ok(probe)).then(|| no_key(kind))
+}
+
 /// Claude flags that skip its permission prompts, or pre-approve tools or settings that do.
 const CLAUDE_UNCHECKED: [&str; 5] = [
     "--dangerously-skip-permissions",
@@ -152,6 +211,8 @@ pub fn unchecked_flag(kind: Kind, args: &[String]) -> Option<String> {
                     || flag == "--permission-mode" && value == Some("bypassPermissions")
                     || prev == "--permission-mode" && a == "bypassPermissions"
             }
+            Kind::OpenCode => flag == "--auto",
+            Kind::Pi => false,
             Kind::Codex => {
                 CODEX_UNCHECKED.contains(&flag)
                     || ["-s", "--sandbox", "-c", "--config"].contains(&flag)
@@ -186,6 +247,23 @@ fn reeve_only(kind: Kind) -> &'static [&'static str] {
         Kind::Codex => &[
             "--cwd",
             "--name",
+            "--pane",
+            "--keep-open",
+            "--force",
+            "--agent",
+            "--bg",
+        ],
+        // Both take their own --agent or --name.
+        Kind::OpenCode => &[
+            "--cwd",
+            "--name",
+            "--pane",
+            "--keep-open",
+            "--force",
+            "--bg",
+        ],
+        Kind::Pi => &[
+            "--cwd",
             "--pane",
             "--keep-open",
             "--force",
@@ -298,6 +376,7 @@ mod tests {
                 Kind::Codex,
                 &["-c", "sandbox_mode=\"danger-full-access\"", "go"],
             ),
+            (Kind::OpenCode, &["--auto", "go"]),
         ] {
             assert!(unchecked_flag(kind, &s(args)).is_some(), "{kind} {args:?}");
         }
@@ -311,6 +390,8 @@ mod tests {
             (Kind::Claude, &["--disallowedTools", "Bash", "go"]),
             (Kind::Codex, &["-s", "workspace-write", "go"]),
             (Kind::Codex, &["--model", "o3", "go"]),
+            (Kind::OpenCode, &["--agent", "build", "go"]),
+            (Kind::Pi, &["--tools", "read,bash", "go"]),
         ] {
             assert_eq!(unchecked_flag(kind, &s(args)), None, "{kind} {args:?}");
         }
@@ -332,6 +413,8 @@ mod tests {
             (Kind::Claude, &["--name", "x"]),
             (Kind::Codex, &["--keep-open"]),
             (Kind::Codex, &["--agent", "claude"]),
+            (Kind::OpenCode, &["--bg"]),
+            (Kind::Pi, &["--agent", "claude"]),
         ] {
             let f = own_flag(kind, &s(args)).expect("refused");
             assert!(own_refusal(&f).contains("before `--`"), "{f}");
@@ -340,9 +423,41 @@ mod tests {
             (Kind::Claude, &["-w", "x", "--model", "opus"][..]),
             (Kind::Claude, &["--worktree", "x", "--agent", "rev"]),
             (Kind::Codex, &["--sandbox", "workspace-write"]),
+            (Kind::OpenCode, &["--agent", "plan"]),
+            (Kind::Pi, &["--name", "x"]),
         ] {
             assert_eq!(own_flag(kind, &s(args)), None, "{kind} {args:?}");
         }
+    }
+
+    #[test]
+    fn an_openrouter_model_is_checked_for_a_key_with_the_agents_own_command() {
+        assert_eq!(
+            key_probe(Kind::OpenCode, &[]),
+            Some(&["opencode", "models", "openrouter"][..])
+        );
+        assert_eq!(
+            key_probe(Kind::Pi, &s(&["--model", "openrouter/a:free"])),
+            Some(&["pi", "auth", "check", "--provider", "openrouter"][..])
+        );
+        assert_eq!(key_probe(Kind::Pi, &s(&["--model", "anthropic/x"])), None);
+        assert_eq!(key_probe(Kind::Claude, &[]), None);
+        assert!(no_key(Kind::OpenCode).contains("OPENROUTER_API_KEY"));
+    }
+
+    #[test]
+    fn a_workers_shell_reads_the_key_itself_and_lets_opencode_reach_reeves_dirs() {
+        let dirs = [Path::new("/st/reeve"), Path::new("/h/it's")];
+        let pi = launch_line(Kind::Pi, &dirs);
+        assert!(pi.contains("find-generic-password -s openrouter-api-key -w"));
+        assert!(!pi.contains("OPENCODE_PERMISSION"));
+        assert_eq!(launch_line(Kind::OpenCode, &[]), pi);
+        assert_eq!(
+            launch_line(Kind::OpenCode, &dirs),
+            format!(
+                r#"{pi}; export OPENCODE_PERMISSION='{{"external_directory":{{"/st/reeve/*":"allow","/h/it'\''s/*":"allow"}}}}'"#
+            )
+        );
     }
 
     #[test]

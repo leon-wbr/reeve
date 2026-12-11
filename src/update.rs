@@ -73,6 +73,8 @@ fn package(kind: Kind) -> &'static str {
     match kind {
         Kind::Claude => "@anthropic-ai/claude-code",
         Kind::Codex => "@openai/codex",
+        Kind::OpenCode => "opencode-ai",
+        Kind::Pi => "@earendil-works/pi-coding-agent",
     }
 }
 
@@ -342,7 +344,7 @@ pub fn main(dry_run: bool) -> io::Result<i32> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let mut code = 0;
-    for kind in [Kind::Claude, Kind::Codex] {
+    for kind in [Kind::Claude, Kind::Codex, Kind::OpenCode, Kind::Pi] {
         let bin = kind.bin();
         let Some(exe) = crate::run::on_path(bin) else {
             println!("{bin}: not on PATH, skipped");

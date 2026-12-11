@@ -74,7 +74,9 @@ enum Top {
         /// Run the named worker in a new Herdr tab
         #[arg(long, requires = "name", conflicts_with = "bg")]
         pane: bool,
-        /// The agent CLI to run. A codex worker outside Herdr is a detached `codex exec`
+        /// The agent CLI to run. A codex worker outside Herdr is a detached `codex exec`; an
+        /// opencode or pi worker runs only in a Herdr pane, on a free OpenRouter model unless its
+        /// arguments pick one (see the README)
         #[arg(long, value_enum, default_value_t = workers::Kind::Claude, conflicts_with = "sandbox")]
         agent: workers::Kind,
         /// Start the named worker in its own git worktree, REPO/.claude/worktrees/NAME on branch
@@ -192,8 +194,8 @@ enum Top {
     Setup(Setup),
     /// Check PATH, the Claude Code setup, the state dir, the agent CLIs and gone workers
     Doctor,
-    /// Upgrade Claude Code and Codex with the tool that installed each (Homebrew, npm or
-    /// `claude update`), and reeve itself from `origin`'s default branch in the checkout it was
+    /// Upgrade Claude Code, Codex, OpenCode and Pi with the tool that installed each (Homebrew,
+    /// npm or `claude update`), and reeve itself from `origin`'s default branch in the checkout it was
     /// built in (built from a dedicated worktree, never the checkout's own tree), through
     /// `reeve heavy`, and print the versions before and after. An agent with a worker still
     /// starting is skipped
@@ -763,20 +765,28 @@ pub fn main() -> ExitCode {
             started.map(|_| 0)
         }
         Top::Run {
-            agent: workers::Kind::Codex,
+            agent: kind @ (workers::Kind::Codex | workers::Kind::OpenCode | workers::Kind::Pi),
             bg,
             args,
             ..
         } => match (bg, explicit) {
-            (true, _) => Err(io::Error::other(
-                "codex has no background session of its own; pass --name for a codex worker",
-            )),
+            (true, _) => Err(io::Error::other(format!(
+                "{kind} has no background session of its own; pass --name for a {kind} worker"
+            ))),
             (_, true) => Err(io::Error::other("sandbox options need --sandbox")),
-            _ => host_check(workers::Kind::Codex, &args).and_then(|_| {
-                Command::new("codex")
-                    .args(&args)
-                    .status()
-                    .map(|s| s.code().unwrap_or(1))
+            _ => host_check(kind, &args).and_then(|_| {
+                if let Some(why) = run::missing_key(kind, &args) {
+                    return Err(io::Error::other(why));
+                }
+                let mut cmd = Command::new(kind.bin());
+                if kind != workers::Kind::Codex {
+                    cmd = Command::new("sh");
+                    cmd.arg("-c")
+                        .arg(format!("{}; exec \"$0\" \"$@\"", run::launch_line(kind, &[])))
+                        .arg(kind.bin());
+                }
+                cmd.args(workers::with_model(kind, &args))
+                    .status().map(|s| s.code().unwrap_or(1))
             }),
         },
         Top::Run {
@@ -1164,6 +1174,8 @@ mod tests {
         assert!(!parse(&["--name", "x", "--sandbox", "sb"]));
         assert!(parse(&["--name", "x", "--agent", "codex", "--worktree"]));
         assert!(!parse(&["--agent", "gemini"]));
+        assert!(parse(&["--name", "x", "--agent", "opencode", "--worktree"]));
+        assert!(parse(&["--name", "x", "--agent", "pi"]));
         assert!(!parse(&["--worktree"]));
         assert!(!parse(&["--agent", "codex", "--sandbox", "sb"]));
     }
