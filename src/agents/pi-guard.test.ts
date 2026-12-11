@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { check, real } from "./pi-guard.ts";
+import { check, real, retry } from "./pi-guard.ts";
 
 const root = real(mkdtempSync(join(tmpdir(), "pi-guard-")));
 const home = join(root, "home");
@@ -107,4 +107,20 @@ test("ordinary work runs", () => {
 	assert.equal(rule("read", { path: ".env" }), undefined);
 	assert.equal(rule("read", { path: "~/.zshrc" }), undefined);
 	assert.equal(rule("mcp__x__y", { query: "q" }), undefined);
+});
+
+test("a run stopped by a rate limit is retried 8 times, backing off to 2 minutes", () => {
+	const ended = (errorMessage: string, role = "assistant", stopReason = "error") => [
+		{ sourceEntry: { id: "u1" }, messages: [{ role: "user" }] },
+		{ sourceEntry: { id: "a1" }, messages: [{ role, stopReason, errorMessage }] },
+	];
+	const busy = ended('429: {"message":"meta/muse-ember-1.1:free is temporarily rate-limited upstream"}');
+	const waits = Array.from({ length: 9 }, (_, n) => retry("error", busy, n)?.waitMs);
+	assert.deepEqual(waits, [5_000, 10_000, 20_000, 40_000, 80_000, 120_000, 120_000, 120_000, undefined]);
+	assert.equal(retry("error", busy, 0)?.drop, "a1");
+	assert.equal(retry("error", ended("529 overloaded_error"), 0)?.waitMs, 5_000);
+	assert.equal(retry("error", ended("401 invalid api key"), 0), undefined);
+	assert.equal(retry("completed", busy, 0), undefined);
+	assert.equal(retry("error", ended("429", "assistant", "stop"), 0), undefined);
+	assert.equal(retry("error", [], 0), undefined);
 });

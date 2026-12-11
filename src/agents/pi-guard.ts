@@ -1,5 +1,6 @@
 // reeve's guard for Pi workers: an auto mode without prompts. A call a rule matches is
-// blocked and its reason goes back to the model; every other call runs. reeve writes this file
+// blocked and its reason goes back to the model; every other call runs. It also retries a
+// run a rate limit or overload stopped, patiently, so no one has to type "continue". reeve writes this file
 // and passes it with `-e`, so edits to the installed copy are overwritten at the next start.
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { appendFileSync, realpathSync } from "node:fs";
@@ -134,7 +135,40 @@ export function check(tool: string, input: Record<string, unknown>, cwd: string,
 	);
 }
 
+/** Patient retries for a worker nobody watches: after Pi's own few, 8 more, 5 s doubling to 2 min. */
+export const RETRY = { attempts: 8, baseMs: 5_000, maxMs: 120_000 };
+const TRANSIENT = /\b(429|500|502|503|504|529)\b|rate.?limit|overloaded|too many requests|temporarily|unavailable/i;
+
+/** The part of Pi's projected context entry a retry looks at. */
+interface Entry {
+	sourceEntry: { id: string };
+	messages: { role?: string; stopReason?: string; errorMessage?: string }[];
+}
+
+/** The failed turn to drop and the wait before trying again, when the run ended on a transient
+ *  provider error and `tried` retries of ours are spent; none otherwise. */
+export function retry(outcome: string, entries: Entry[], tried: number): { drop: string; waitMs: number } | undefined {
+	const last = entries.at(-1);
+	const m = last?.messages.at(-1);
+	if (outcome !== "error" || tried >= RETRY.attempts || m?.role !== "assistant" || m.stopReason !== "error") return undefined;
+	if (!TRANSIENT.test(m.errorMessage ?? "")) return undefined;
+	return { drop: last!.sourceEntry.id, waitMs: Math.min(RETRY.baseMs * 2 ** tried, RETRY.maxMs) };
+}
+
 export default function (pi: ExtensionAPI) {
+	let tried = 0;
+	pi.on("agent_before_settle", async (event, ctx) => {
+		const next = retry(event.outcome, event.context.contextEntries as Entry[], tried);
+		if (!next) {
+			tried = 0;
+			return undefined;
+		}
+		tried++;
+		if (ctx.hasUI) ctx.ui.notify(`reeve: provider busy, retry ${tried}/${RETRY.attempts} in ${next.waitMs / 1000}s`, "warning");
+		await new Promise((r) => setTimeout(r, next.waitMs));
+		// Like Pi's own retry: the failed turn stays in the session but leaves the model's context.
+		return { entries: [...event.entries, { type: "context_edit", targetId: next.drop, replacement: null }], continue: true };
+	});
 	pi.registerFlag("reeve-guard-dirs", { description: "Dirs besides the worktree a reeve worker may write", type: "string", default: "" });
 	pi.registerFlag("reeve-guard-log", { description: "File reeve's guard logs blocked calls to", type: "string", default: "" });
 	pi.on("tool_call", async (event, ctx) => {
