@@ -982,6 +982,111 @@ fn a_worktree_worker_starts_in_its_own_worktree_under_the_main_checkout() {
     assert_eq!(worker_cwd(&root, "wt"), tree.to_str().unwrap());
 }
 
+fn git(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t", "-C"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8_lossy(&o.stdout).trim().to_string()
+}
+
+/// A checkout with one pushed commit on `main` and a bare `origin` it pushes to; returns
+/// the checkout's HEAD.
+fn origin_project() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap();
+    let origin = root.join("origin.git");
+    git(&root, &["init", "-q", "--bare", "-b", "main", "origin.git"]);
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    git(&project, &["init", "-q", "-b", "main"]);
+    git(
+        &project,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&project, &["commit", "-q", "--allow-empty", "-m", "a"]);
+    let local = git(&project, &["rev-parse", "HEAD"]);
+    git(&project, &["push", "-q", "origin", "main"]);
+    (d, root, project, local)
+}
+
+#[test]
+fn a_worktree_worker_starts_at_the_fetched_default_branch_not_the_local_head() {
+    let (_d, root, project, local) = origin_project();
+    // The origin moves on while this checkout stays where it was.
+    let other = root.join("other");
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            root.join("origin.git").to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["commit", "-q", "--allow-empty", "-m", "b"]);
+    let remote = git(&other, &["rev-parse", "HEAD"]);
+    git(&other, &["push", "-q", "origin", "main"]);
+
+    let args = [
+        "run",
+        "--name",
+        "wt",
+        "--bg",
+        "--worktree",
+        "--agent",
+        "codex",
+        "--",
+        "go",
+    ];
+    let o = reeve(&root, &project, &args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains("couldn't fetch"));
+    started(&root, "wt");
+    let tree = project.join(".claude/worktrees/wt");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), remote);
+    // The main checkout's own HEAD and working tree are untouched.
+    assert_eq!(git(&project, &["rev-parse", "HEAD"]), local);
+    assert_eq!(git(&project, &["branch", "--show-current"]), "main");
+}
+
+#[test]
+fn a_failed_fetch_starts_the_worktree_from_the_local_head_with_a_warning() {
+    let (_d, root, project, local) = origin_project();
+    // The origin is gone, so the fetch before creating the worktree fails.
+    std::fs::remove_dir_all(root.join("origin.git")).unwrap();
+    let args = [
+        "run",
+        "--name",
+        "wt",
+        "--bg",
+        "--worktree",
+        "--agent",
+        "codex",
+        "--",
+        "go",
+    ];
+    let o = reeve(&root, &project, &args);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        stderr.matches("couldn't fetch from origin").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("local HEAD"), "{stderr}");
+    started(&root, "wt");
+    let tree = project.join(".claude/worktrees/wt");
+    assert_eq!(git(&tree, &["rev-parse", "HEAD"]), local);
+}
+
 #[test]
 fn a_handoff_from_a_codex_session_starts_a_codex_successor() {
     let (d, project, _elsewhere) = dirs();

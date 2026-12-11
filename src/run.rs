@@ -4,6 +4,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use crate::workers::Kind;
 
@@ -69,8 +70,117 @@ pub fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
-/// The worker's own worktree: made from HEAD on branch `worktree-NAME` the first time, and
-/// used again by a worker restarted under the same name.
+/// `git fetch --quiet REMOTE BRANCH` in `dir`, killed after 10 s so a slow or unreachable
+/// remote can't stall starting a worker.
+fn fetch(dir: &Path, remote: &str, branch: &str) -> Result<(), String> {
+    let mut child = Command::new("git")
+        .args(["fetch", "--quiet", remote, branch])
+        .current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(_)) => return Err("git fetch failed".into()),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("git fetch timed out".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
+/// The remote a new worktree branch is fetched from: the one the current branch tracks,
+/// else `origin`, else none.
+fn fetch_remote(from: &Path) -> Option<String> {
+    let remotes = git(from, &["remote"]).ok()?;
+    let has = |r: &str| remotes.lines().any(|x| x == r);
+    if let Ok(up) = git(
+        from,
+        &[
+            "rev-parse",
+            "--abbrev-ref",
+            "--symbolic-full-name",
+            "@{upstream}",
+        ],
+    ) && let Some((remote, _)) = up.split_once('/')
+        && has(remote)
+    {
+        return Some(remote.to_string());
+    }
+    has("origin").then(|| "origin".to_string())
+}
+
+/// The default branch of `remote`, as known from the last fetch: what `<remote>/HEAD`
+/// points at, else `main` or `master` when they are known.
+fn known_default(from: &Path, remote: &str) -> Option<String> {
+    let head = format!("refs/remotes/{remote}/HEAD");
+    if let Ok(short) = git(from, &["symbolic-ref", "--short", &head])
+        && let Some(branch) = short.strip_prefix(&format!("{remote}/"))
+    {
+        return Some(branch.to_string());
+    }
+    ["main", "master"]
+        .into_iter()
+        .find(|b| {
+            git(
+                from,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    &format!("refs/remotes/{remote}/{b}^{{commit}}"),
+                ],
+            )
+            .is_ok()
+        })
+        .map(|b| b.to_string())
+}
+
+/// Where a new worktree branch starts: `<remote>/<default branch>`, fetched first so a
+/// main checkout that hasn't been pulled doesn't hand a worker stale code. `None` (start
+/// from the local HEAD, as before) when there is no remote to fetch from, or when fetching
+/// fails, which warns once.
+fn remote_base(from: &Path) -> Option<String> {
+    let remote = fetch_remote(from)?;
+    let candidates = match known_default(from, &remote) {
+        Some(branch) => vec![branch],
+        None => vec!["main".to_string(), "master".to_string()],
+    };
+    let mut why = String::new();
+    for branch in &candidates {
+        match fetch(from, &remote, branch) {
+            Ok(()) => {
+                let base = format!("{remote}/{branch}");
+                if git(
+                    from,
+                    &["rev-parse", "--verify", "-q", &format!("{base}^{{commit}}")],
+                )
+                .is_ok()
+                {
+                    return Some(base);
+                }
+                why = format!("{base} is missing after fetching it");
+            }
+            Err(e) => why = e,
+        }
+    }
+    eprintln!(
+        "reeve: couldn't fetch from {remote} ({why}); the worktree starts from the local HEAD instead"
+    );
+    None
+}
+
+/// The worker's own worktree: made on branch `worktree-NAME` the first time, from the
+/// remote's default branch (fetched first) when there is one to fetch from, else from
+/// HEAD, and used again by a worker restarted under the same name.
 pub fn worktree(from: &Path, name: &str) -> io::Result<PathBuf> {
     let common = git(
         from,
@@ -98,9 +208,25 @@ pub fn worktree(from: &Path, name: &str) -> io::Result<PathBuf> {
             &format!("refs/heads/{branch}"),
         ],
     );
-    let args: Vec<&str> = match exists {
-        Ok(_) => vec!["worktree", "add", "--quiet", &path, &branch],
-        Err(_) => vec!["worktree", "add", "--quiet", "-b", &branch, &path],
+    let base = if exists.is_ok() {
+        None
+    } else {
+        remote_base(from)
+    };
+    let args: Vec<&str> = match (&exists, &base) {
+        (Ok(_), _) => vec!["worktree", "add", "--quiet", &path, &branch],
+        (Err(_), Some(base)) => {
+            vec![
+                "worktree",
+                "add",
+                "--quiet",
+                "-b",
+                &branch,
+                &path,
+                base.as_str(),
+            ]
+        }
+        (Err(_), None) => vec!["worktree", "add", "--quiet", "-b", &branch, &path],
     };
     git(from, &args)?;
     Ok(dir)
