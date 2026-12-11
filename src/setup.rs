@@ -184,7 +184,7 @@ pub fn add_hook(settings: &mut Value, k: Kind) -> Result<bool, String> {
     }
     let file = match k {
         Kind::Claude => "settings.json",
-        Kind::Codex => "hooks.json",
+        _ => "hooks.json",
     };
     let Some(top) = settings.as_object_mut() else {
         return Err(format!("{file} is not a JSON object"));
@@ -610,7 +610,7 @@ pub fn install(p: &Paths, version: &str, with_md: bool, now: u64) -> io::Result<
                 "hooks `reeve ls --brief` (session start), `reeve hook context` (prompts, tool \
                  calls and auto mode denials) and `reeve hook background` (Bash calls)"
             }
-            Kind::Codex => {
+            _ => {
                 "hooks `reeve ls --brief` (session start) and `reeve hook context` (prompts and \
                  tool calls)"
             }
@@ -758,7 +758,7 @@ pub fn render_check(pieces: &[(String, Piece)], k: Kind, with_md: bool) -> Strin
     let md = match (with_md, k) {
         (false, _) => "",
         (true, Kind::Claude) => " --claude-md",
-        (true, Kind::Codex) => " --agents-md",
+        (true, _) => " --agents-md",
     };
     let setup = format!("`reeve setup {k}{md}`");
     pieces

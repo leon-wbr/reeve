@@ -62,9 +62,7 @@ pub fn send(
     let Some(r) = remote else {
         msg::write_atomic(&store.inbox(), &m)?;
         if local.as_ref().is_some_and(crate::workers::wake) {
-            println!(
-                "queued {id} for {to}, and typed a prompt into its idle Codex pane to show it"
-            );
+            println!("queued {id} for {to}, and typed a prompt into its idle pane to show it");
         } else {
             println!(
                 "queued {id} for {to}; it sees it through its inbox Monitor, or at its next prompt or tool call"
@@ -258,7 +256,7 @@ pub fn start_hint(name: &str, kind: crate::workers::Kind) -> String {
              sent to you with `reeve send {name}`, which you act on. Busy, you also get them at \
              your next tool call."
         ),
-        crate::workers::Kind::Codex => format!(
+        _ => format!(
             "reeve: You are worker {name}. A message sent to you with `reeve send {name}` shows up \
              at your next prompt or tool call, or as you end your turn; act on it. While you wait \
              on a job (CI, `reeve heavy`), keep your turn going and poll it: an ended turn is \

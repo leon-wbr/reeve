@@ -432,6 +432,7 @@ pub fn start_check(agent: Kind) -> Result<Option<String>, String> {
             Ok(result) => codex_from(&result, now),
             Err(_) => return Ok(None),
         },
+        Kind::OpenCode | Kind::Pi => return Ok(None),
     };
     before_start(&r, now)
 }
