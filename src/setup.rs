@@ -17,7 +17,7 @@ pub fn marker(k: Kind) -> String {
     format!("# reeve setup {k}")
 }
 pub const MATCHER: &str = "startup|resume|clear|compact";
-pub const DESCRIPTION: &str = "reeve is installed: test suites, e2e, builds and installs go \
+pub const DESCRIPTION: &str = "reeve is installed. Test suites, e2e, builds and installs go \
 through `reeve heavy`, in the background; named workers outlive this session; `reeve handoff` \
 starts your successor. Read before heavy, long or parallel work, or a handoff.";
 const STUB_START: &str = "Written by `reeve setup ";
@@ -891,6 +891,8 @@ mod tests {
         assert_eq!(stub_version(&s), Some("1.2.3"));
         assert_eq!(stub_version("---\nname: reeve\n---\nmine\n"), None);
         assert!(DESCRIPTION.len() / 4 <= 60, "{}", DESCRIPTION.len() / 4);
+        // Pi's strict YAML parser drops a skill whose plain scalar holds ": " or " #".
+        assert!(!DESCRIPTION.contains(": ") && !DESCRIPTION.contains(" #"));
         assert_eq!(stub_state(Some(&s), C, "1.2.3"), Piece::Ok);
         assert_eq!(stub_state(Some(&s), C, "1.2.4"), Piece::Stale);
         assert_eq!(stub_state(None, C, "1.2.3"), Piece::Missing);
