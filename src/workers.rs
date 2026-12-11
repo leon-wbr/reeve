@@ -440,6 +440,24 @@ pub fn split_prompt(args: &[String]) -> Result<(&[String], &str), String> {
     }
 }
 
+/// A flag and its value in one argument, as zsh passes an unquoted `$VAR` holding
+/// `--model x`, are split into words as sh would: the agent would take the whole as an unknown
+/// flag and exit at start. A value with spaces comes as its own argument, or after `=`.
+pub fn split_flags(flags: &[String]) -> Vec<String> {
+    let joined = |a: &str| {
+        a.split_once(char::is_whitespace).is_some_and(|(f, _)| {
+            f.starts_with('-') && !f.trim_start_matches('-').is_empty() && !f.contains('=')
+        })
+    };
+    flags
+        .iter()
+        .flat_map(|a| match joined(a) {
+            true => a.split_whitespace().map(String::from).collect(),
+            false => vec![a.clone()],
+        })
+        .collect()
+}
+
 /// The caller's task, then where its report goes and what it says. One line, because a pane
 /// types it; the heavy rule comes from the skill, not from here.
 pub fn with_report(prompt: &str, report: &Path) -> String {
@@ -1404,6 +1422,7 @@ pub fn run(
 ) -> io::Result<()> {
     check_name(name).map_err(io::Error::other)?;
     let (flags, prompt) = split_prompt(args).map_err(io::Error::other)?;
+    let flags = &split_flags(flags);
     if let Some(f) = crate::run::unchecked_flag(kind, flags) {
         return Err(io::Error::other(crate::run::unchecked_refusal(&f)));
     }
@@ -2871,6 +2890,26 @@ mod tests {
         assert_eq!(split_prompt(&a), Ok((&a[..2], "fix it")));
         assert!(split_prompt(&[]).is_err());
         assert!(split_prompt(&s(&["fix it", "--model"])).is_err());
+    }
+
+    #[test]
+    fn a_flag_and_its_value_in_one_argument_are_split_as_sh_would() {
+        // zsh passes an unquoted `M="--model x"` as one word; the agent would exit at start.
+        assert_eq!(
+            split_flags(&s(&["--model openrouter/a:free", "-c", "x y"])),
+            s(&["--model", "openrouter/a:free", "-c", "x y"])
+        );
+        assert_eq!(
+            split_flags(&s(&["--model  a  --agent b"])),
+            s(&["--model", "a", "--agent", "b"])
+        );
+        for kept in [
+            &["--append-system-prompt=be brief please"][..],
+            &["--append-system-prompt", "- be brief"],
+            &["-- x"],
+        ] {
+            assert_eq!(split_flags(&s(kept)), s(kept), "{kept:?}");
+        }
     }
 
     #[test]
