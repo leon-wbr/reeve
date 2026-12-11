@@ -222,9 +222,21 @@ pub fn add_hook(settings: &mut Value, k: Kind) -> Result<bool, String> {
 /// `heavy`: it runs any command, so its rule would let any command past the classifier. `run`
 /// and `handoff` refuse agent flags that skip permission checks on the host
 /// (`run::unchecked_flag`).
-const ALLOWED: [&str; 13] = [
-    "ls", "watch", "report", "close", "run", "handoff", "feedback", "doctor", "rm", "inbox",
-    "waiting", "usage", "--skill",
+const ALLOWED: [&str; 14] = [
+    "ls",
+    "watch",
+    "report",
+    "close",
+    "run",
+    "handoff",
+    "feedback",
+    "doctor",
+    "rm",
+    "inbox",
+    "waiting",
+    "usage",
+    "allowance",
+    "--skill",
 ];
 
 /// Subcommands an earlier setup wrote rules for and this one takes out again: they are gone.
