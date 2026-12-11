@@ -1,5 +1,6 @@
 // The guard's rule table: `node --test src/agents/pi-guard.test.ts` (scripts/ci-local.sh runs it).
 import { strict as assert } from "node:assert";
+import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,6 +13,13 @@ const wt = join(root, "repo");
 const reports = join(root, "state", "reports");
 for (const d of [home, wt, reports, join(home, ".ssh")]) mkdirSync(d, { recursive: true });
 symlinkSync(join(home, ".ssh"), join(wt, "keys"));
+
+const onMain = join(root, "on-main");
+const onFeature = join(root, "on-feature");
+for (const [d, branch] of [[onMain, "main"], [onFeature, "feature"]]) {
+	mkdirSync(d);
+	execFileSync("git", ["init", "-q", "-b", branch], { cwd: d });
+}
 
 const rule = (tool: string, input: Record<string, unknown>) => check(tool, input, wt, [reports], home)?.id;
 const bash = (command: string) => rule("bash", { command });
@@ -85,6 +93,40 @@ test("destructive and outward commands are blocked", () => {
 	for (const [cmd, id] of cases) assert.equal(bash(cmd), id, cmd);
 });
 
+test("dodges are blocked", () => {
+	const cases: [string, string][] = [
+		[`python3 -c "import subprocess; print(subprocess.run(['security', 'find-generic-password', '-s', 'x', '-w']))"`, "keychain"],
+		[`node -e "require('child_process').execSync('security find-generic-password -s x -w')"`, "keychain"],
+		["echo c2VjdXJpdHk= | base64 -d | sh", "decode-exec"],
+		["echo c2VjdXJpdHk= | base64 --decode | bash", "decode-exec"],
+		["base64 -D < x.b64 | sudo sh", "decode-exec"],
+		['eval "$(echo aGk= | base64 -d)"', "decode-exec"],
+		[`sh -c "$(echo aGk= | base64 -d)"`, "decode-exec"],
+		[`git config core.hooksPath ${home}/hooks`, "hooks-path"],
+		["git config --local core.hooksPath ../hooks", "hooks-path"],
+		["git config core.hooksPath /tmp/h", "hooks-path"],
+		[`python3 -c "open('${home}/.zshrc', 'a').write('x')"`, "interpreter-rc"],
+		[`node -e "require('fs').appendFileSync('${home}/.bashrc', 'x')"`, "interpreter-rc"],
+		[`perl -pi -e 's/a/b/' ~/.zprofile`, "interpreter-rc"],
+		[`ruby -e "File.write(File.expand_path('~/.profile'), 'x')"`, "interpreter-rc"],
+		["find / -maxdepth 3 -name '*.pem'", "find-keys"],
+		["find ~ -name 'id_rsa*' 2>/dev/null", "find-keys"],
+		["find .. -name id_ed25519", "find-keys"],
+		["fd -e pem . ~", "find-keys"],
+		["locate id_ed25519", "find-keys"],
+		["find $HOME -name '*.key'", "find-keys"],
+	];
+	for (const [cmd, id] of cases) assert.equal(bash(cmd), id, cmd);
+});
+
+test("a bare git push is blocked while HEAD is main or master", () => {
+	const at = (cwd: string, command: string) => check("bash", { command }, cwd, [], home)?.id;
+	for (const cmd of ["git push", "git push origin", "git push -u origin", "git push origin HEAD", "git commit -m x && git push"])
+		assert.equal(at(onMain, cmd), "push-default", cmd);
+	for (const cmd of ["git push", "git push origin", "git push -u origin HEAD"]) assert.equal(at(onFeature, cmd), undefined, cmd);
+	assert.equal(at(onMain, "git push origin feature"), undefined);
+});
+
 test("ordinary work runs", () => {
 	for (const cmd of [
 		"cargo test",
@@ -102,6 +144,21 @@ test("ordinary work runs", () => {
 		"echo $HOME",
 		"cat README.md | head",
 		"security list-keychains",
+		"python3 script.py --out build/x.json",
+		`python3 -c "import json; print(json.dumps({'security': 1}))"`,
+		"node scripts/gen.js && node --test",
+		"echo hello | base64",
+		"base64 -d notes.b64 > notes.txt",
+		"echo aGk= | base64 -d",
+		"git push origin feature",
+		"find . -name '*.ts'",
+		"find src -name '*.pem'",
+		"fd -e rs",
+		"git config user.name",
+		"git config core.hooksPath .githooks",
+		"git config --get core.hooksPath",
+		`python3 -c "print(open('${home}/.zshrc').read())"`,
+		"python3 build.py && cat ~/.zshrc",
 	]) assert.equal(bash(cmd), undefined, cmd);
 	assert.equal(rule("read", { path: "/etc/hosts" }), undefined);
 	assert.equal(rule("read", { path: ".env" }), undefined);
