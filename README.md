@@ -55,6 +55,7 @@ For Codex, `reeve setup codex` does the same with Codex's hooks, skills and rule
 - `reeve sandbox`: build, list, use and remove sandboxes.
 - `reeve heavy`: queue builds and test suites so agents take turns ([docs/heavy.md](docs/heavy.md)).
 - `reeve stats`: sum up reeve's local event log ([docs/events.md](docs/events.md)).
+- `reeve usage`: the Claude Code and Codex plan windows, an OpenRouter row when a key is available, and one row per allowance in the ledger below. `reeve allowance` lists expiring budgets with the pace to use them up, planned spends and anchor drifts; `reeve allowance anchor NAME USD` records a dashboard balance and `reeve allowance plan NAME WHAT USD` a planned spend ([docs/allowances.md](docs/allowances.md)).
 - `reeve feedback "text"`: save a note about reeve itself and offer to post it as an issue ([docs/events.md](docs/events.md)).
 - `reeve setup claude [--claude-md] [--check] [--remove]`: add, check or remove the hooks, the allow rules, the skill stub and, with `--claude-md`, the CLAUDE.md block.
 - `reeve setup codex [--agents-md] [--check] [--remove]`: the same for Codex ([docs/codex.md](docs/codex.md)).
@@ -126,6 +127,7 @@ reeve builds only those, and is meant to be measured against plain Claude Code a
 - [docs/use-cases/](docs/use-cases/)
 - [docs/metrics.md](docs/metrics.md)
 - [docs/events.md](docs/events.md)
+- [docs/allowances.md](docs/allowances.md)
 - [docs/codex.md](docs/codex.md)
 - [docs/opencode-pi.md](docs/opencode-pi.md)
 - [docs/remotes.md](docs/remotes.md)

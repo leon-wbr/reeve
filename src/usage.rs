@@ -3,7 +3,8 @@
 //! `rate_limits` it got with its last answer; `reeve usage record` keeps a copy. Codex answers
 //! `account/rateLimits/read` in `codex app-server`. When an OpenRouter key is available, its own
 //! row shows the key's tier, free-model requests today and credit spend this month against its
-//! limit, from `GET /api/v1/key` (see [`openrouter`]).
+//! limit, from `GET /api/v1/key` (see [`openrouter`]). One row per allowance in reeve's ledger
+//! shows what is left of an expiring budget (see [`crate::allowance`]).
 
 use crate::msg::{fmt_utc, parse_utc};
 use crate::workers::Kind;
@@ -146,6 +147,9 @@ pub struct Reading {
     /// OpenRouter only: where its key came from (`env`, `config`, `command` or `keychain`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub key_source: Option<&'static str>,
+    /// Allowance rows only: the expiring budget this row tracks (see `crate::allowance`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allowance: Option<crate::allowance::AllowanceReading>,
     /// Why nothing could be read at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<String>,
@@ -166,6 +170,7 @@ impl Reading {
             free_today: None,
             monthly_spend: None,
             key_source: None,
+            allowance: None,
             unknown: Some(why.into()),
             read_at: None,
             stale: false,
@@ -244,6 +249,7 @@ pub fn claude_from(snap: &Value, now: u64, source: &str) -> Reading {
         free_today: None,
         monthly_spend: None,
         key_source: None,
+        allowance: None,
         unknown: None,
         read_at: at.map(fmt_utc),
         stale: at.is_none_or(|a| now.saturating_sub(a) > STALE_SECS),
@@ -326,6 +332,7 @@ pub fn codex_from(result: &Value, now: u64) -> Reading {
         free_today: None,
         monthly_spend: None,
         key_source: None,
+        allowance: None,
         unknown: None,
         read_at: Some(fmt_utc(now)),
         stale: false,
@@ -484,6 +491,7 @@ pub fn openrouter_from(result: &Value, now: u64) -> Reading {
         free_today,
         monthly_spend,
         key_source: None,
+        allowance: None,
         unknown: None,
         read_at: Some(fmt_utc(now)),
         stale: false,
@@ -492,7 +500,7 @@ pub fn openrouter_from(result: &Value, now: u64) -> Reading {
 }
 
 /// Splits the body from the HTTP status `curl -w` appends after a `\n`.
-fn split_http_code(out: &str) -> (&str, Option<u32>) {
+pub(crate) fn split_http_code(out: &str) -> (&str, Option<u32>) {
     let out = out.trim_end();
     match out.rsplit_once('\n') {
         Some((body, code)) if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) => {
@@ -682,6 +690,62 @@ pub fn start_check(agent: Kind) -> Result<Option<String>, String> {
     before_start(&r, now)
 }
 
+/// One row per allowance in the ledger (see `crate::allowance`), on a bare `reeve usage` only:
+/// an allowance is not a harness, and `--agent` filters are for harnesses. The seed migrates to
+/// the ledger on this first read; a ledger that cannot be read is one `unknown` row.
+pub fn allowances(now: u64) -> Vec<Reading> {
+    let loaded = match crate::allowance::load() {
+        Ok(Some(l)) => l,
+        Ok(None) => return vec![],
+        Err(e) => {
+            return vec![Reading::unknown(
+                "allowance",
+                "reeve's allowance ledger",
+                &e.to_string(),
+            )];
+        }
+    };
+    if loaded.migrated
+        && let Err(e) = crate::allowance::save(&loaded.ledger)
+    {
+        eprintln!(
+            "reeve: could not write the migrated allowance ledger {}: {e}",
+            crate::allowance::ledger_path()
+                .map_or_else(|_| String::new(), |p| crate::setup::tilde(&p))
+        );
+    }
+    loaded
+        .ledger
+        .allowances
+        .iter()
+        .map(|orig| {
+            let mut a = orig.clone();
+            crate::allowance::apply_rollover(&mut a, now);
+            let (cost, _) = crate::allowance::cost_for(&a, now);
+            let est = crate::allowance::estimate(&a, now, cost);
+            let source = if est.source == "cost report" {
+                crate::allowance::COST_REPORT_LABEL.to_string()
+            } else {
+                "allowance ledger: last anchor minus logged spend".to_string()
+            };
+            Reading {
+                agent: "allowance",
+                plan: None,
+                limit_reached: None,
+                windows: vec![],
+                free_today: None,
+                monthly_spend: None,
+                key_source: None,
+                allowance: Some(crate::allowance::reading_for(&a, &est, now)),
+                unknown: None,
+                read_at: Some(fmt_utc(now)),
+                stale: false,
+                source,
+            }
+        })
+        .collect()
+}
+
 pub fn read(agent: Option<Kind>, now: u64) -> Vec<Reading> {
     let want = |k| agent.is_none_or(|a| a == k);
     let claude = want(Kind::Claude).then(|| std::thread::spawn(move || claude(now)));
@@ -689,6 +753,10 @@ pub fn read(agent: Option<Kind>, now: u64) -> Vec<Reading> {
     // the OpenCode/Pi filters whose workers spend from it, never on a Claude or Codex filter.
     let openrouter = matches!(agent, None | Some(Kind::OpenCode | Kind::Pi))
         .then(|| std::thread::spawn(move || openrouter(now)));
+    // Allowance rows likewise ride only on a bare `reeve usage`.
+    let allowances = agent
+        .is_none()
+        .then(|| std::thread::spawn(move || allowances(now)));
     let codex = want(Kind::Codex).then(|| codex(now));
     claude
         .map(|h| h.join().expect("claude reading"))
@@ -697,6 +765,12 @@ pub fn read(agent: Option<Kind>, now: u64) -> Vec<Reading> {
         .chain(
             openrouter
                 .map(|h| h.join().expect("openrouter reading"))
+                .into_iter()
+                .flatten(),
+        )
+        .chain(
+            allowances
+                .map(|h| h.join().expect("allowance readings"))
                 .into_iter()
                 .flatten(),
         )
@@ -722,7 +796,7 @@ fn left(secs: u64) -> String {
 }
 
 /// `$50` for a whole-dollar limit, `$12.50` otherwise: the limit half of a spend part.
-fn money(v: f64) -> String {
+pub(crate) fn money(v: f64) -> String {
     if v.fract() == 0.0 {
         format!("${v:.0}")
     } else {
@@ -744,6 +818,9 @@ pub fn render(r: &Reading, now: u64) -> String {
             .map(|s| format!(" (via {s})"))
             .unwrap_or_default();
         return format!("{head}unknown: {why}{via}");
+    }
+    if let Some(a) = &r.allowance {
+        return crate::allowance::render_reading(a, now);
     }
     let mut parts: Vec<String> = r
         .windows

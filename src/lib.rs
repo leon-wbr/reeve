@@ -1,4 +1,5 @@
 pub mod agents;
+mod allowance;
 mod autoclose;
 mod background;
 mod build_info;
@@ -226,6 +227,10 @@ enum Top {
     /// reset time and when each CLI reported it, or `unknown` and why. Codex is asked through
     /// `codex app-server`; Claude's numbers are what its statusline last got (see `record`)
     Usage(UsageArgs),
+    /// Expiring budgets (allowances): balances left, pace to use them up, planned spends and how
+    /// far the last anchors drifted from the estimate. `anchor` records a dashboard balance and
+    /// `plan` a planned spend; see docs/allowances.md
+    Allowance(AllowanceArgs),
     /// Machines reachable over ssh, each with a plain message box (see docs/remotes.md)
     #[command(subcommand)]
     Remote(RemoteCmd),
@@ -387,6 +392,34 @@ enum UsageCmd {
     /// Call it from your statusline command, e.g. `echo "$input" | reeve usage record`. It
     /// prints nothing. The file is REEVE_CLAUDE_USAGE, else ~/.local/state/reeve/usage/claude.json
     Record,
+}
+
+#[derive(clap::Args)]
+#[command(args_conflicts_with_subcommands = true)]
+struct AllowanceArgs {
+    #[command(subcommand)]
+    cmd: Option<AllowanceCmd>,
+}
+
+#[derive(Subcommand)]
+enum AllowanceCmd {
+    /// Record a balance read off a dashboard for NAME, in dollars. It is compared with the
+    /// estimate it replaces, and the drift is kept for `reeve allowance`
+    Anchor {
+        /// The allowance name, e.g. anthropic-api
+        name: String,
+        /// The balance left, in dollars
+        amount: f64,
+    },
+    /// Record a planned spend of USD dollars on WHAT against NAME
+    Plan {
+        /// The allowance name, e.g. anthropic-api
+        name: String,
+        /// What the spend is for (quote it if it has spaces)
+        what: String,
+        /// The planned amount, in dollars
+        usd: f64,
+    },
 }
 
 #[derive(Subcommand)]
@@ -931,6 +964,20 @@ pub fn main() -> ExitCode {
             window,
             ..
         }) => usage::main(agent, json, &max, window),
+        Top::Allowance(AllowanceArgs {
+            cmd:
+                Some(AllowanceCmd::Anchor { name, amount }),
+        }) => allowance::anchor_cmd(&name, amount, msg::now_secs())
+            .map(|line| println!("{line}"))
+            .map(|_| 0),
+        Top::Allowance(AllowanceArgs {
+            cmd: Some(AllowanceCmd::Plan { name, what, usd }),
+        }) => allowance::plan_cmd(&name, &what, usd, msg::now_secs())
+            .map(|line| println!("{line}"))
+            .map(|_| 0),
+        Top::Allowance(AllowanceArgs { cmd: None }) => allowance::list_cmd(msg::now_secs())
+            .map(|out| println!("{out}"))
+            .map(|_| 0),
         Top::Report { name } => {
             ev.worker = Some(name.clone());
             workers()
@@ -1300,6 +1347,24 @@ mod tests {
         assert!(!parse(&[
             "--name", "next", "--notes", "n.md", "--pane", "--bg"
         ]));
+    }
+
+    #[test]
+    fn allowance_anchor_and_plan_parse() {
+        let parse = |args: &[&str]| Cli::try_parse_from(["reeve"].iter().chain(args)).is_ok();
+        assert!(parse(&["allowance"]));
+        assert!(parse(&["allowance", "anchor", "anthropic-api", "62.50"]));
+        assert!(parse(&[
+            "allowance",
+            "plan",
+            "anthropic-api",
+            "fixture shader learn",
+            "8.50"
+        ]));
+        assert!(!parse(&["allowance", "anchor", "anthropic-api"]));
+        assert!(!parse(&["allowance", "anchor", "anthropic-api", "lots"]));
+        assert!(!parse(&["allowance", "plan", "anthropic-api", "x"]));
+        assert!(!parse(&["allowance", "bogus"]));
     }
 
     #[test]
