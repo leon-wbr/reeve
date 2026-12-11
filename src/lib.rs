@@ -783,7 +783,7 @@ pub fn main() -> ExitCode {
                 if kind != workers::Kind::Codex {
                     cmd = Command::new("sh");
                     cmd.arg("-c")
-                        .arg(format!("{}; exec \"$0\" \"$@\"", run::launch_line(kind, &[])))
+                        .arg(format!("{}; exec \"$0\" \"$@\"", run::launch_line(kind, &[], &args)))
                         .arg(kind.bin());
                 }
                 cmd.args(workers::with_model(kind, &args))

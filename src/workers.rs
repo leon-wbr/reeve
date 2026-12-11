@@ -1024,7 +1024,7 @@ fn start_pane(w: &Worker, tab: &str, args: &[String]) -> io::Result<bool> {
         let state = w.report.parent().and_then(Path::parent);
         let inbox = crate::msg::home().ok();
         let dirs: Vec<&Path> = state.into_iter().chain(inbox.as_deref()).collect();
-        let line = crate::run::launch_line(kind, &dirs);
+        let line = crate::run::launch_line(kind, &dirs, args);
         if let Err(e) = stdout("herdr", ["pane", "run", pane, &line]) {
             let _ = herdr(["tab", "close", tab]);
             return Err(e);

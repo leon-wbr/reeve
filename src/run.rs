@@ -130,12 +130,16 @@ pub const KEYCHAIN_SERVICE: &str = "openrouter-api-key";
 
 /// Run by the worker's own shell before the agent, so reeve never holds the key. OpenCode asks
 /// before it touches a file outside its folder, so it is also allowed `dirs` (reeve's state dir
-/// and inbox), through the `OPENCODE_PERMISSION` it merges into its config.
-pub fn launch_line(kind: Kind, dirs: &[&Path]) -> String {
+/// and inbox), through the `OPENCODE_PERMISSION` it merges into its config; its helper agents
+/// are kept off a paid model through `OPENCODE_CONFIG_CONTENT`, pinned to the worker's model.
+pub fn launch_line(kind: Kind, dirs: &[&Path], flags: &[String]) -> String {
     let key = format!(
         r#"[ -n "$OPENROUTER_API_KEY" ] || export OPENROUTER_API_KEY="$(security find-generic-password -s {KEYCHAIN_SERVICE} -w 2>/dev/null)""#
     );
-    match kind.agent().launch_extra(dirs) {
+    match kind
+        .agent()
+        .launch_extra(dirs, crate::workers::model(kind, flags))
+    {
         Some(extra) => format!("{key}; {extra}"),
         None => key,
     }
@@ -377,16 +381,34 @@ mod tests {
     #[test]
     fn a_workers_shell_reads_the_key_itself_and_lets_opencode_reach_reeves_dirs() {
         let dirs = [Path::new("/st/reeve"), Path::new("/h/it's")];
-        let pi = launch_line(Kind::Pi, &dirs);
+        let pi = launch_line(Kind::Pi, &dirs, &[]);
         assert!(pi.contains("find-generic-password -s openrouter-api-key -w"));
         assert!(!pi.contains("OPENCODE_PERMISSION"));
-        assert_eq!(launch_line(Kind::OpenCode, &[]), pi);
+        assert!(!pi.contains("OPENCODE_CONFIG_CONTENT"));
+        let m = crate::workers::FREE_MODEL;
+        let config = serde_json::json!({
+            "agent": {"title": {"disable": true}, "summary": {"model": m}, "compaction": {"model": m}},
+            "agents": {"title": {"disabled": true}, "summary": {"model": m}, "compaction": {"model": m}},
+            "small_model": m,
+        })
+        .to_string();
         assert_eq!(
-            launch_line(Kind::OpenCode, &dirs),
+            launch_line(Kind::OpenCode, &[], &[]),
+            format!("{pi}; export OPENCODE_CONFIG_CONTENT='{config}'")
+        );
+        assert_eq!(
+            launch_line(Kind::OpenCode, &dirs, &[]),
             format!(
-                r#"{pi}; export OPENCODE_PERMISSION='{{"external_directory":{{"/st/reeve/*":"allow","/h/it'\''s/*":"allow"}}}}'"#
+                r#"{pi}; export OPENCODE_PERMISSION='{{"external_directory":{{"/st/reeve/*":"allow","/h/it'\''s/*":"allow"}}}}'; export OPENCODE_CONFIG_CONTENT='{config}'"#
             )
         );
+        // A model the flags give replaces the free default everywhere.
+        let given = launch_line(Kind::OpenCode, &dirs, &s(&["--model", "openrouter/a:free"]));
+        assert!(
+            given.contains(r#""small_model":"openrouter/a:free""#),
+            "{given}"
+        );
+        assert!(!given.contains(m), "{given}");
     }
 
     #[test]
