@@ -1335,18 +1335,52 @@ pub fn wake_due(woken: Option<&str>, newest: &str, needs: impl FnOnce() -> bool)
     woken != Some(newest) && needs()
 }
 
-/// Types [`WAKE_PROMPT`] into `w`'s pane when [`wake_due`], for `reeve send` and for the
-/// follower that catches a message sent while the worker was busy; says whether it did.
+/// What a wake types into a `kind` pane for its unread `msgs`: Codex gets [`WAKE_PROMPT`], which
+/// its prompt hook answers with the messages. OpenCode and Pi run no hook, so they get the
+/// messages themselves, one line.
+pub fn wake_text(kind: Kind, msgs: &[Value]) -> Option<String> {
+    match kind {
+        Kind::Claude => None,
+        Kind::Codex => Some(WAKE_PROMPT.into()),
+        Kind::OpenCode | Kind::Pi => (!msgs.is_empty()).then(|| {
+            msgs.iter()
+                .map(crate::inbox::line)
+                .collect::<Vec<_>>()
+                .join("  ")
+        }),
+    }
+}
+
+/// Types [`wake_text`] into `w`'s pane when [`wake_due`], for `reeve send` and for the
+/// follower that catches a message sent while the worker was busy; says whether it did. The
+/// messages it typed in whole are read.
 pub fn wake(w: &Worker, newest: &str) -> bool {
     let marker = w.report.with_extension("woken");
     let woken = fs::read_to_string(&marker).ok();
-    let typed = wake_due(woken.as_deref(), newest, || {
+    if !wake_due(woken.as_deref(), newest, || {
         needs_wake(w, Agent::Idle) && needs_wake(w, agent(w))
-    }) && stdout("herdr", ["pane", "run", &w.handle, WAKE_PROMPT]).is_ok();
-    if typed {
-        let _ = fs::write(marker, newest);
+    }) {
+        return false;
     }
-    typed
+    let Ok(store) = crate::msg::Store::open() else {
+        return false;
+    };
+    let msgs = crate::inbox::for_worker(&store, &w.name, now());
+    let Some(text) = wake_text(w.agent, &msgs) else {
+        return false;
+    };
+    if stdout("herdr", ["pane", "run", &w.handle, &text]).is_err() {
+        return false;
+    }
+    let _ = fs::write(marker, newest);
+    // Herdr may still show it idle: auto-close must not take the read messages for a done worker.
+    crate::autoclose::note_agent(w, Agent::Working, now());
+    if text != WAKE_PROMPT {
+        for m in &msgs {
+            let _ = store.mark_read(crate::msg::field(m, "id"));
+        }
+    }
+    true
 }
 
 /// How to stop a worker's agent by hand.
@@ -2660,6 +2694,24 @@ mod tests {
         assert!(wake_due(Some("m1"), "m2", || true));
         assert!(!wake_due(Some("m2"), "m2", || panic!("probed")));
         assert!(!wake_due(None, "m1", || false));
+    }
+
+    #[test]
+    fn a_pane_without_hooks_gets_its_own_messages_typed_in_and_codex_the_prompt_its_hook_answers() {
+        let m = |id: &str, body: &str| serde_json::json!({ "id": id, "from": "boss", "to": "x", "body": body });
+        let ms = [m("m1", "rebase\nthen push"), m("m2", "and stop")];
+        assert_eq!(wake_text(Kind::Codex, &ms).as_deref(), Some(WAKE_PROMPT));
+        assert_eq!(wake_text(Kind::Claude, &ms), None);
+        for k in [Kind::OpenCode, Kind::Pi] {
+            let t = wake_text(k, &ms).unwrap();
+            assert!(
+                t.contains("message m1 from boss: rebase ⏎ then push"),
+                "{t}"
+            );
+            assert!(t.contains("message m2 from boss: and stop"), "{t}");
+            assert!(!t.contains('\n') && !t.contains("reeve inbox"), "{t}");
+            assert_eq!(wake_text(k, &[]), None);
+        }
     }
 
     #[test]
