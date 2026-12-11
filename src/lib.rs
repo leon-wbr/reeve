@@ -83,7 +83,8 @@ enum Top {
         #[arg(long, value_enum, default_value_t = workers::Kind::Claude, conflicts_with = "sandbox")]
         agent: workers::Kind,
         /// Start the named worker in its own git worktree, REPO/.claude/worktrees/NAME on branch
-        /// worktree-NAME, made from HEAD unless it is there already
+        /// worktree-NAME, made from the remote's default branch (fetched first; the local HEAD
+        /// when there is no remote or the fetch fails) unless it is there already
         #[arg(long, requires = "name")]
         worktree: bool,
         /// Run it in a sandbox with --dangerously-skip-permissions. Without NAME the sandbox is
