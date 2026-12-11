@@ -21,9 +21,9 @@ const CODEX_TIMEOUT: Duration = Duration::from_secs(20);
 const OPENROUTER_TIMEOUT: Duration = Duration::from_secs(20);
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/key";
 const OPENROUTER_SOURCE: &str = "OpenRouter, GET /api/v1/key";
-/// The Keychain item OpenCode and Pi workers read their OpenRouter key from; the same service
-/// name their shells use (see `docs/opencode-pi.md`), kept here so `usage` need not lean on `run`.
-const OPENROUTER_KEYCHAIN_SERVICE: &str = "openrouter-api-key";
+/// The hour of day (UTC) at which OpenRouter's free-model daily request allowance resets.
+/// The API doesn't report it; 00:00 UTC was observed from the live allowance resetting there.
+pub const FREE_DAILY_RESET_UTC_HOUR: u64 = 0;
 
 /// One plan window a provider reports: `session` (the 5-hour one) or `weekly`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -109,11 +109,13 @@ impl Limit {
     }
 }
 
-/// OpenRouter only: free-model requests today, against the daily free allowance.
+/// OpenRouter only: free-model requests today, against the daily free allowance, and when
+/// that allowance resets (UTC; see [`FREE_DAILY_RESET_UTC_HOUR`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FreeToday {
     pub used: u64,
     pub limit: u64,
+    pub resets_at: String,
 }
 
 /// OpenRouter only: credit spend this month, against the key's monthly limit when it has one.
@@ -141,6 +143,9 @@ pub struct Reading {
     /// OpenRouter only: credit spend this month against the key limit.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monthly_spend: Option<MonthlySpend>,
+    /// OpenRouter only: where its key came from (`env`, `config`, `command` or `keychain`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_source: Option<&'static str>,
     /// Why nothing could be read at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<String>,
@@ -160,6 +165,7 @@ impl Reading {
             windows: vec![],
             free_today: None,
             monthly_spend: None,
+            key_source: None,
             unknown: Some(why.into()),
             read_at: None,
             stale: false,
@@ -237,6 +243,7 @@ pub fn claude_from(snap: &Value, now: u64, source: &str) -> Reading {
         .collect(),
         free_today: None,
         monthly_spend: None,
+        key_source: None,
         unknown: None,
         read_at: at.map(fmt_utc),
         stale: at.is_none_or(|a| now.saturating_sub(a) > STALE_SECS),
@@ -318,6 +325,7 @@ pub fn codex_from(result: &Value, now: u64) -> Reading {
             .collect(),
         free_today: None,
         monthly_spend: None,
+        key_source: None,
         unknown: None,
         read_at: Some(fmt_utc(now)),
         stale: false,
@@ -400,6 +408,18 @@ fn count(v: &Value) -> Option<u64> {
     })
 }
 
+/// When the free-model daily allowance next resets after `now` (epoch seconds, UTC): today at
+/// [`FREE_DAILY_RESET_UTC_HOUR`], or tomorrow at that hour if it has passed.
+fn next_free_reset(now: u64) -> u64 {
+    let day = 86_400;
+    let reset_today = now - now % day + FREE_DAILY_RESET_UTC_HOUR * 3600;
+    if now < reset_today {
+        reset_today
+    } else {
+        reset_today + day
+    }
+}
+
 /// OpenRouter's numbers from a `GET /api/v1/key` reply, read at `now`: its tier as the plan
 /// (`free tier` or `credits`), free-model requests today and credit spend this month.
 pub fn openrouter_from(result: &Value, now: u64) -> Reading {
@@ -439,6 +459,7 @@ pub fn openrouter_from(result: &Value, now: u64) -> Reading {
         Some(FreeToday {
             used: count(&f["used"])?,
             limit: count(&f["limit"])?,
+            resets_at: fmt_utc(next_free_reset(now)),
         })
     });
     let monthly_spend = data["usage_monthly"]
@@ -462,42 +483,12 @@ pub fn openrouter_from(result: &Value, now: u64) -> Reading {
         windows: vec![],
         free_today,
         monthly_spend,
+        key_source: None,
         unknown: None,
         read_at: Some(fmt_utc(now)),
         stale: false,
         source: OPENROUTER_SOURCE.into(),
     }
-}
-
-/// The OpenRouter key to read with: the environment's if it names one, else the Keychain's.
-/// Trimmed; empty counts as unset. The key is only ever held in memory here.
-fn openrouter_key_from(env: Option<String>, keychain: Option<String>) -> Option<String> {
-    [env, keychain]
-        .into_iter()
-        .flatten()
-        .map(|k| k.trim().to_string())
-        .find(|k| !k.is_empty())
-}
-
-fn keychain_key() -> Option<String> {
-    let out = Command::new("security")
-        .args([
-            "find-generic-password",
-            "-s",
-            OPENROUTER_KEYCHAIN_SERVICE,
-            "-w",
-        ])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn openrouter_key() -> Option<String> {
-    let env = std::env::var("OPENROUTER_API_KEY").ok();
-    let has_env = env.as_deref().is_some_and(|v| !v.trim().is_empty());
-    openrouter_key_from(env, (!has_env).then(keychain_key).flatten())
 }
 
 /// Splits the body from the HTTP status `curl -w` appends after a `\n`.
@@ -590,14 +581,25 @@ fn openrouter_reading(result: Result<Value, String>, now: u64) -> Reading {
     }
 }
 
-/// OpenRouter's reading when a key is available (`OPENROUTER_API_KEY`, else the Keychain item
-/// `openrouter-api-key`); `None`, and so no row at all, when there is no key.
+/// OpenRouter's reading when a key is available — resolved by `crate::openrouter_key::resolve`
+/// (env, then config key, then config key command, then the macOS Keychain default) — `None`,
+/// and so no row at all, when no key is configured anywhere. A configured source that fails
+/// (a key command exiting non-zero) is one `unknown` row.
 pub fn openrouter(now: u64) -> Option<Reading> {
-    let key = openrouter_key()?;
-    Some(openrouter_reading(
-        openrouter_query(&key, OPENROUTER_TIMEOUT),
-        now,
-    ))
+    match crate::openrouter_key::resolve() {
+        Ok(Some(resolved)) => {
+            let mut reading =
+                openrouter_reading(openrouter_query(&resolved.key, OPENROUTER_TIMEOUT), now);
+            reading.key_source = Some(resolved.source.name());
+            Some(reading)
+        }
+        Ok(None) => None,
+        Err(failure) => {
+            let mut reading = Reading::unknown("openrouter", OPENROUTER_SOURCE, &failure.why);
+            reading.key_source = Some(failure.source.name());
+            Some(reading)
+        }
+    }
 }
 
 /// Why a harness can't take new work at `now`: Codex says its limit is reached, or a window it
@@ -737,7 +739,11 @@ pub fn render(r: &Reading, now: u64) -> String {
             .map(|p| format!("plan {p}  "))
             .unwrap_or_default();
     if let Some(why) = &r.unknown {
-        return format!("{head}unknown: {why}");
+        let via = r
+            .key_source
+            .map(|s| format!(" (via {s})"))
+            .unwrap_or_default();
+        return format!("{head}unknown: {why}{via}");
     }
     let mut parts: Vec<String> = r
         .windows
@@ -759,7 +765,10 @@ pub fn render(r: &Reading, now: u64) -> String {
         })
         .collect();
     if let Some(f) = &r.free_today {
-        parts.push(format!("free {}/{} today", f.used, f.limit));
+        let resets = parse_utc(&f.resets_at)
+            .map(|t| format!(", resets in {}", left(t.saturating_sub(now))))
+            .unwrap_or_default();
+        parts.push(format!("free {}/{} today{resets}", f.used, f.limit));
     }
     if let Some(m) = &r.monthly_spend {
         parts.push(match m.limit_usd {
@@ -768,6 +777,9 @@ pub fn render(r: &Reading, now: u64) -> String {
             }
             _ => format!("${:.2}/month", m.usage_usd),
         });
+    }
+    if let Some(s) = r.key_source {
+        parts.push(format!("via {s}"));
     }
     let read = match r.read_at.as_deref().and_then(parse_utc) {
         Some(t) if now.saturating_sub(t) < 5 => "read now".to_string(),
@@ -1129,7 +1141,8 @@ mod tests {
             r.free_today,
             Some(FreeToday {
                 used: 68,
-                limit: 1000
+                limit: 1000,
+                resets_at: "2026-11-05T00:00:00Z".into(),
             })
         );
         assert_eq!(
@@ -1141,11 +1154,12 @@ mod tests {
         );
         assert_eq!(
             render(&r, NOW),
-            "openrouter  plan credits  free 68/1000 today  $0.00 of $50/month  read now"
+            "openrouter  plan credits  free 68/1000 today, resets in 10h13m  $0.00 of $50/month  read now"
         );
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v["free_today"]["used"], 68);
         assert_eq!(v["free_today"]["limit"], 1000);
+        assert_eq!(v["free_today"]["resets_at"], "2026-11-05T00:00:00Z");
         assert_eq!(v["monthly_spend"]["usage_usd"], 0.0);
         assert_eq!(v["monthly_spend"]["limit_usd"], 50.0);
 
@@ -1159,7 +1173,7 @@ mod tests {
         assert_eq!(r.plan.as_deref(), Some("free tier"));
         assert_eq!(
             render(&r, NOW),
-            "openrouter  plan free tier  free 68/1000 today  $0.00/month  read now"
+            "openrouter  plan free tier  free 68/1000 today, resets in 10h13m  $0.00/month  read now"
         );
 
         let frac = json!({"data": {
@@ -1173,21 +1187,36 @@ mod tests {
     }
 
     #[test]
-    fn no_openrouter_key_means_no_key_to_read_with() {
-        assert_eq!(openrouter_key_from(None, None), None);
-        assert_eq!(
-            openrouter_key_from(None, Some("  keychain-key\n".into())),
-            Some("keychain-key".into())
+    fn the_free_daily_allowance_resets_at_midnight_utc() {
+        assert_eq!(FREE_DAILY_RESET_UTC_HOUR, 0);
+        // 2026-11-04 20:06:00 UTC: the next reset is 00:00 UTC, 3h54m away.
+        let evening = 1_793_822_760;
+        assert_eq!(next_free_reset(evening), evening + 3 * 3600 + 54 * 60);
+        assert_eq!(fmt_utc(next_free_reset(evening)), "2026-11-05T00:00:00Z");
+        // At the reset itself the next one is a day away; a second before it, a second.
+        let midnight = 1_793_836_800;
+        assert_eq!(next_free_reset(midnight), midnight + 86_400);
+        assert_eq!(next_free_reset(midnight - 1), midnight);
+        let r = openrouter_from(
+            &json!({"data": {
+                "is_free_tier": true,
+                "limit": null,
+                "usage_monthly": 0,
+                "free_model_daily_requests": {"used": 68, "limit": 1000},
+            }}),
+            evening,
         );
         assert_eq!(
-            openrouter_key_from(Some(" env-key ".into()), Some("keychain-key".into())),
-            Some("env-key".into())
+            render(&r, evening),
+            "openrouter  plan free tier  free 68/1000 today, resets in 3h54m  $0.00/month  read now"
         );
+        // The row names where the key came from when the resolver supplied one.
+        let mut r = r;
+        r.key_source = Some("keychain");
         assert_eq!(
-            openrouter_key_from(Some("   ".into()), Some("keychain-key".into())),
-            Some("keychain-key".into())
+            render(&r, evening),
+            "openrouter  plan free tier  free 68/1000 today, resets in 3h54m  $0.00/month  via keychain  read now"
         );
-        assert_eq!(openrouter_key_from(Some(String::new()), None), None);
     }
 
     #[test]
@@ -1196,6 +1225,17 @@ mod tests {
         assert_eq!(
             render(&r, NOW),
             "openrouter  unknown: HTTP 401: Invalid API key"
+        );
+        // A failed key command (see crate::openrouter_key) reads the same way, with its source.
+        let mut r = openrouter_reading(Err("key command failed: exit 3".into()), NOW);
+        assert_eq!(
+            render(&r, NOW),
+            "openrouter  unknown: key command failed: exit 3"
+        );
+        r.key_source = Some("command");
+        assert_eq!(
+            render(&r, NOW),
+            "openrouter  unknown: key command failed: exit 3 (via command)"
         );
         let e = json!({"error": {"message": "Invalid API key", "code": 401}});
         assert_eq!(

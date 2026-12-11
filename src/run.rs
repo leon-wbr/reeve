@@ -124,18 +124,15 @@ pub fn missing_agent(kind: Kind) -> Option<String> {
     })
 }
 
-/// The Keychain item (service name) an OpenCode or Pi worker's shell reads its OpenRouter key
-/// from when `OPENROUTER_API_KEY` isn't set.
-pub const KEYCHAIN_SERVICE: &str = "openrouter-api-key";
-
-/// Run by the worker's own shell before the agent, so reeve never holds the key. OpenCode asks
-/// before it touches a file outside its folder, so it is also allowed `dirs` (reeve's state dir
-/// and inbox), through the `OPENCODE_PERMISSION` it merges into its config; its helper agents
-/// are kept off a paid model through `OPENCODE_CONFIG_CONTENT`, pinned to the worker's model.
+/// Run by the worker's own shell before the agent, so reeve never holds the key: the shell
+/// fills `OPENROUTER_API_KEY` from the same sources `reeve usage` resolves (see
+/// [`crate::openrouter_key`]), and a literal config key is re-read by the shell from its file,
+/// never typed into the pane. OpenCode asks before it touches a file outside its folder, so it
+/// is also allowed `dirs` (reeve's state dir and inbox), through the `OPENCODE_PERMISSION` it
+/// merges into its config; its helper agents are kept off a paid model through
+/// `OPENCODE_CONFIG_CONTENT`, pinned to the worker's model.
 pub fn launch_line(kind: Kind, dirs: &[&Path], flags: &[String]) -> String {
-    let key = format!(
-        r#"[ -n "$OPENROUTER_API_KEY" ] || export OPENROUTER_API_KEY="$(security find-generic-password -s {KEYCHAIN_SERVICE} -w 2>/dev/null)""#
-    );
+    let key = crate::openrouter_key::shell_line();
     match kind
         .agent()
         .launch_extra(dirs, crate::workers::model(kind, flags))
@@ -152,12 +149,14 @@ pub fn key_probe(kind: Kind, flags: &[String]) -> Option<&'static [&'static str]
 
 pub fn no_key(kind: Kind) -> String {
     format!(
-        "{kind} has no OpenRouter key, so its worker would stop at its first turn: set OPENROUTER_API_KEY, or add the key to the Keychain as `{KEYCHAIN_SERVICE}` (README, \"OpenCode and Pi workers\")"
+        "{kind} has no OpenRouter key, so its worker would stop at its first turn: set OPENROUTER_API_KEY, add a literal `key` or a `key_command` under `openrouter` in reeve's config file, or add the key to the Keychain as `{}` (README, \"OpenCode and Pi workers\")",
+        crate::openrouter_key::KEYCHAIN_SERVICE
     )
 }
 
-/// Why an OpenCode or Pi worker on an OpenRouter model can't start: no key in the environment,
-/// none in the Keychain (checked without reading it) and none the agent stored itself.
+/// Why an OpenCode or Pi worker on an OpenRouter model can't start: no key from any source
+/// [`crate::openrouter_key::configured`] knows (environment, config file, Keychain item —
+/// checked without reading it) and none the agent stored itself.
 pub fn missing_key(kind: Kind, flags: &[String]) -> Option<String> {
     let probe = key_probe(kind, flags)?;
     let ok = |argv: &[&str]| {
@@ -169,9 +168,7 @@ pub fn missing_key(kind: Kind, flags: &[String]) -> Option<String> {
             .status()
             .is_ok_and(|s| s.success())
     };
-    let set = std::env::var_os("OPENROUTER_API_KEY").is_some_and(|v| !v.is_empty());
-    let keychain = || ok(&["security", "find-generic-password", "-s", KEYCHAIN_SERVICE]);
-    (!set && !keychain() && !ok(probe)).then(|| no_key(kind))
+    (!crate::openrouter_key::configured() && !ok(probe)).then(|| no_key(kind))
 }
 
 /// The first of `args` by which the agent would act on the host without asking first. The

@@ -11,6 +11,7 @@ mod heavy;
 mod inbox;
 pub mod mem;
 mod msg;
+mod openrouter_key;
 mod push;
 mod remote;
 mod run;

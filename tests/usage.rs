@@ -109,6 +109,24 @@ fn fake_curl(dir: &Path, body: &str, code: u32) {
 
 const PAID_KEY_REPLY: &str = r#"{"data":{"is_free_tier":false,"limit":50,"limit_remaining":50,"limit_reset":"monthly","usage":0,"usage_daily":0,"usage_weekly":0,"usage_monthly":0,"free_model_daily_requests":{"used":68,"limit":1000,"remaining":932}}}"#;
 
+/// Writes `$XDG_CONFIG_HOME/reeve/config.json` under `dir/config` and returns the file's path
+/// plus the config home to pass as `XDG_CONFIG_HOME`.
+fn write_config(dir: &Path, body: &str) -> std::path::PathBuf {
+    let path = dir.join("config/reeve/config.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[cfg(unix)]
+fn set_config_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(not(unix))]
+fn set_config_mode(_path: &Path, _mode: u32) {}
+
 #[test]
 fn record_then_usage_prints_a_line_per_agent_and_json_for_scripts() {
     let t = tempfile::tempdir().unwrap();
@@ -222,7 +240,11 @@ fn openrouter_row_reads_the_env_key_and_never_puts_it_in_curls_argv() {
     assert_eq!(o.status.code(), Some(0), "{o:?}");
     let text = out(&o);
     assert!(
-        text.contains("openrouter  plan credits  free 68/1000 today  $0.00 of $50/month  read now"),
+        text.contains("openrouter  plan credits  free 68/1000 today, resets in "),
+        "{text}"
+    );
+    assert!(
+        text.contains("  $0.00 of $50/month  via env  read now"),
         "{text}"
     );
     let stderr = String::from_utf8_lossy(&o.stderr);
@@ -253,12 +275,21 @@ fn openrouter_row_reads_the_env_key_and_never_puts_it_in_curls_argv() {
         .find(|a| a["agent"] == "openrouter")
         .unwrap_or_else(|| panic!("no openrouter reading in {v}"));
     assert_eq!(or["plan"], "credits");
+    assert_eq!(or["key_source"], "env");
     assert_eq!(or["free_today"]["used"], 68);
     assert_eq!(or["free_today"]["limit"], 1000);
+    assert!(
+        or["free_today"]["resets_at"]
+            .as_str()
+            .unwrap_or_default()
+            .ends_with('Z'),
+        "{or}"
+    );
     assert_eq!(or["monthly_spend"]["usage_usd"], 0.0);
     assert_eq!(or["monthly_spend"]["limit_usd"], 50.0);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn openrouter_row_reads_the_keychain_key_when_the_env_is_unset() {
     let t = tempfile::tempdir().unwrap();
@@ -275,6 +306,7 @@ fn openrouter_row_reads_the_keychain_key_when_the_env_is_unset() {
         text.contains("openrouter  plan credits  free 68/1000 today"),
         "{text}"
     );
+    assert!(text.contains("via keychain"), "{text}");
     assert!(!text.contains(FAKE_KEY), "{text}");
     let args = std::fs::read_to_string(t.path().join("curl.args")).unwrap();
     assert!(!args.contains(FAKE_KEY), "key in curl argv: {args}");
@@ -309,4 +341,158 @@ fn openrouter_http_error_is_unknown_and_leaks_no_key() {
     assert!(!String::from_utf8_lossy(&o.stderr).contains(FAKE_KEY));
     let args = std::fs::read_to_string(t.path().join("curl.args")).unwrap();
     assert!(!args.contains(FAKE_KEY), "key in curl argv: {args}");
+}
+
+#[test]
+fn openrouter_row_reads_a_literal_key_from_the_config_file() {
+    let t = tempfile::tempdir().unwrap();
+    fake_curl(t.path(), PAID_KEY_REPLY, 200);
+    let path = write_config(
+        t.path(),
+        &serde_json::json!({"openrouter": {"key": FAKE_KEY}}).to_string(),
+    );
+    set_config_mode(&path, 0o600);
+    let cfg_home = t.path().join("config").display().to_string();
+    let o = reeve_env(
+        t.path(),
+        &["usage"],
+        None,
+        &[("XDG_CONFIG_HOME", &cfg_home)],
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let text = out(&o);
+    assert!(
+        text.contains("openrouter  plan credits  free 68/1000 today, resets in "),
+        "{text}"
+    );
+    assert!(text.contains("via config"), "{text}");
+    assert!(!text.contains(FAKE_KEY), "{text}");
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(FAKE_KEY));
+    let sent = std::fs::read_to_string(t.path().join("curl.stdin")).unwrap();
+    assert!(
+        sent.contains(&format!("Authorization: Bearer {FAKE_KEY}")),
+        "{sent}"
+    );
+}
+
+#[test]
+fn openrouter_row_reads_the_key_from_the_config_key_command() {
+    let t = tempfile::tempdir().unwrap();
+    fake_curl(t.path(), PAID_KEY_REPLY, 200);
+    let command = format!("printf '%s\\n' '{FAKE_KEY}'");
+    write_config(
+        t.path(),
+        &serde_json::json!({"openrouter": {"key_command": command}}).to_string(),
+    );
+    let cfg_home = t.path().join("config").display().to_string();
+    let o = reeve_env(
+        t.path(),
+        &["usage"],
+        None,
+        &[("XDG_CONFIG_HOME", &cfg_home)],
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let text = out(&o);
+    assert!(
+        text.contains("openrouter  plan credits  free 68/1000 today, resets in "),
+        "{text}"
+    );
+    assert!(text.contains("via command"), "{text}");
+    assert!(!text.contains(FAKE_KEY), "{text}");
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(FAKE_KEY));
+    let sent = std::fs::read_to_string(t.path().join("curl.stdin")).unwrap();
+    assert!(
+        sent.contains(&format!("Authorization: Bearer {FAKE_KEY}")),
+        "{sent}"
+    );
+    let args = std::fs::read_to_string(t.path().join("curl.args")).unwrap();
+    assert!(!args.contains(FAKE_KEY), "key in curl argv: {args}");
+}
+
+#[test]
+fn a_failing_config_key_command_is_unknown_and_never_calls_openrouter() {
+    let t = tempfile::tempdir().unwrap();
+    fake_curl(t.path(), PAID_KEY_REPLY, 200);
+    write_config(
+        t.path(),
+        &serde_json::json!({"openrouter": {"key_command": "exit 3"}}).to_string(),
+    );
+    let cfg_home = t.path().join("config").display().to_string();
+    let o = reeve_env(
+        t.path(),
+        &["usage"],
+        None,
+        &[("XDG_CONFIG_HOME", &cfg_home)],
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let text = out(&o);
+    assert!(
+        text.contains("openrouter  unknown: key command failed: exit 3 (via command)"),
+        "{text}"
+    );
+    assert!(
+        !t.path().join("curl.args").exists(),
+        "curl ran despite the failed key command"
+    );
+}
+
+#[test]
+fn the_env_key_wins_over_the_config_key_and_command() {
+    let t = tempfile::tempdir().unwrap();
+    fake_curl(t.path(), PAID_KEY_REPLY, 200);
+    let other = "test-other-fake-key";
+    let path = write_config(
+        t.path(),
+        &serde_json::json!({"openrouter": {"key": other, "key_command": "exit 3"}}).to_string(),
+    );
+    set_config_mode(&path, 0o600);
+    let cfg_home = t.path().join("config").display().to_string();
+    let o = reeve_env(
+        t.path(),
+        &["usage"],
+        None,
+        &[
+            ("OPENROUTER_API_KEY", FAKE_KEY),
+            ("XDG_CONFIG_HOME", &cfg_home),
+        ],
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let text = out(&o);
+    assert!(
+        text.contains("openrouter  plan credits  free 68/1000 today, resets in "),
+        "{text}"
+    );
+    assert!(text.contains("via env"), "{text}");
+    let sent = std::fs::read_to_string(t.path().join("curl.stdin")).unwrap();
+    assert!(
+        sent.contains(&format!("Authorization: Bearer {FAKE_KEY}")),
+        "{sent}"
+    );
+    assert!(!sent.contains(other), "{sent}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_group_readable_config_with_a_literal_key_warns_on_stderr_without_the_key() {
+    let t = tempfile::tempdir().unwrap();
+    fake_curl(t.path(), PAID_KEY_REPLY, 200);
+    let path = write_config(
+        t.path(),
+        &serde_json::json!({"openrouter": {"key": FAKE_KEY}}).to_string(),
+    );
+    set_config_mode(&path, 0o644);
+    let cfg_home = t.path().join("config").display().to_string();
+    let o = reeve_env(
+        t.path(),
+        &["usage"],
+        None,
+        &[("XDG_CONFIG_HOME", &cfg_home)],
+    );
+    assert_eq!(o.status.code(), Some(0), "{o:?}");
+    let text = out(&o);
+    assert!(text.contains("openrouter  plan credits"), "{text}");
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(stderr.contains("chmod 600"), "{stderr}");
+    assert!(!stderr.contains(FAKE_KEY), "{stderr}");
+    assert!(!text.contains(FAKE_KEY), "{text}");
 }
