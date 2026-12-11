@@ -246,6 +246,16 @@ pub fn follow(r: &Registry, name: &str) {
         // The report reaches the parent first, with nobody running `ls` or `watch`.
         crate::push::quietly();
         let Ok(w) = r.get(name) else { return };
+        // A message sent while it worked waits until it is back at its prompt.
+        let newest = crate::msg::Store::open().ok().and_then(|s| {
+            let unread = crate::inbox::for_worker(&s, name, workers::now());
+            unread
+                .last()
+                .map(|m| crate::msg::field(m, "id").to_string())
+        });
+        if let Some(id) = newest {
+            workers::wake(&w, &id);
+        }
         let o = sweep(r, std::slice::from_ref(&w));
         match o.get(name) {
             Some(Outcome::Closed(_)) => return,

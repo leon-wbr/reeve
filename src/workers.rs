@@ -1329,11 +1329,24 @@ pub fn needs_wake(w: &Worker, a: Agent) -> bool {
     w.agent != Kind::Claude && w.backend == Backend::Pane && a == Agent::Idle
 }
 
-/// Types [`WAKE_PROMPT`] into `w`'s pane when [`needs_wake`]; says whether it did.
-pub fn wake(w: &Worker) -> bool {
-    w.agent != Kind::Claude
-        && needs_wake(w, agent(w))
-        && stdout("herdr", ["pane", "run", &w.handle, WAKE_PROMPT]).is_ok()
+/// Whether to wake a worker for `newest`, its newest unread message: once per message, and only
+/// when `needs` (the probe, so it runs last) says the pane waits at its prompt.
+pub fn wake_due(woken: Option<&str>, newest: &str, needs: impl FnOnce() -> bool) -> bool {
+    woken != Some(newest) && needs()
+}
+
+/// Types [`WAKE_PROMPT`] into `w`'s pane when [`wake_due`], for `reeve send` and for the
+/// follower that catches a message sent while the worker was busy; says whether it did.
+pub fn wake(w: &Worker, newest: &str) -> bool {
+    let marker = w.report.with_extension("woken");
+    let woken = fs::read_to_string(&marker).ok();
+    let typed = wake_due(woken.as_deref(), newest, || {
+        needs_wake(w, Agent::Idle) && needs_wake(w, agent(w))
+    }) && stdout("herdr", ["pane", "run", &w.handle, WAKE_PROMPT]).is_ok();
+    if typed {
+        let _ = fs::write(marker, newest);
+    }
+    typed
 }
 
 /// How to stop a worker's agent by hand.
@@ -2639,6 +2652,14 @@ mod tests {
         }
         w.backend = Backend::Bg;
         assert!(!needs_wake(&w, Agent::Idle));
+    }
+
+    #[test]
+    fn each_message_wakes_an_idle_pane_once_and_a_repeat_costs_no_probe() {
+        assert!(wake_due(None, "m1", || true));
+        assert!(wake_due(Some("m1"), "m2", || true));
+        assert!(!wake_due(Some("m2"), "m2", || panic!("probed")));
+        assert!(!wake_due(None, "m1", || false));
     }
 
     #[test]

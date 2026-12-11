@@ -43,7 +43,7 @@ Codex hooks get no token count, but their `transcript_path` is the session's rol
 Codex has no Monitor tool, so a Codex worker gets a message sent to it with `reeve send NAME` from `reeve hook context`, at its next prompt or tool call; the session-start line tells it so. Two cases have no such call:
 
 - **At the end of a turn**, the Stop hook shows unread messages and keeps the turn going (`decision: block`). It also stops a named worker once (not when `stop_hook_active`) whose report isn't written, a worker that isn't kept open: Codex tends to end its turn to wait on CI or a build, and nothing wakes it after that. It is told to write the report, or to keep polling in the turn.
-- **Idle at its prompt**, a Codex pane runs no hook. `reeve send` then types a short prompt into the pane (`herdr pane run`), and the prompt hook shows the message.
+- **Idle at its prompt**, a Codex pane runs no hook. `reeve send` then types a short prompt into the pane (`herdr pane run`), and the prompt hook shows the message. A message sent while it works, and not read by the time it is back at its prompt, gets that prompt then, from the follower `reeve run` starts; each message wakes it once.
 
 A background `codex exec` worker exits after its turn and sees one only once resumed.
 
