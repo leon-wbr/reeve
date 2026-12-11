@@ -1,6 +1,6 @@
 ---
 name: reeve
-description: reeve is installed: test suites, e2e, builds and installs go through `reeve heavy`, in the background; named workers outlive this session; `reeve handoff` starts your successor. Read before heavy, long or parallel work, or a handoff.
+description: reeve is installed. Test suites, e2e, builds and installs go through `reeve heavy`, in the background; named workers outlive this session; `reeve handoff` starts your successor. Read before heavy, long or parallel work, or a handoff.
 ---
 
 reeve is installed on this machine. Use it for:
