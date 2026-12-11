@@ -584,7 +584,10 @@ pub fn agent_args(
         Kind::Codex => codex_args(report, inbox, &flags.collect::<Vec<_>>()),
         // OpenCode's TUI takes its first message as --prompt; a positional is a project dir.
         Kind::OpenCode => flags.chain(["--prompt".into()]).collect(),
-        Kind::Pi => flags.chain(["--name".into(), name.into()]).collect(),
+        Kind::Pi => flags
+            .chain(crate::agents::pi::guard_args(report, inbox))
+            .chain(["--name".into(), name.into()])
+            .collect(),
     }
 }
 
@@ -1471,6 +1474,10 @@ pub fn run(
     let inbox = crate::msg::home()
         .ok()
         .filter(|h| fs::create_dir_all(h).is_ok());
+    if let Some(why) = crate::run::unguarded(kind, &report) {
+        let _ = fs::rename(&old, &report);
+        return Err(io::Error::other(why));
+    }
     let own = agent_args(kind, name, &report, inbox.as_deref(), flags);
     let prompt = with_report(prompt, &report);
     let cwd = std::env::current_dir()?;
@@ -2628,7 +2635,7 @@ pub fn report(r: &Registry, name: &str) -> io::Result<String> {
             State::Gone => format!("worker {name} has no report yet: it {}", gone_why(&w)),
             s => format!("worker {name} has no report yet ({s})"),
         })),
-        r => r,
+        r => r.map(|text| crate::agents::pi::with_guard_note(text, &w.report)),
     }
 }
 
@@ -3239,11 +3246,10 @@ mod tests {
             args(Kind::OpenCode, &["-m", "openrouter/a:free"]),
             s(&["-m", "openrouter/a:free", "--prompt"])
         );
-        assert_eq!(args(Kind::Pi, &[]), s(&["--model", m, "--name", "x"]));
-        assert_eq!(
-            args(Kind::Pi, &["--model=o/b"]),
-            s(&["--model=o/b", "--name", "x"])
-        );
+        let guard = crate::agents::pi::guard_args(report, None);
+        let pi = |f: &[&str]| [s(f), guard.clone(), s(&["--name", "x"])].concat();
+        assert_eq!(args(Kind::Pi, &[]), pi(&["--model", m]));
+        assert_eq!(args(Kind::Pi, &["--model=o/b"]), pi(&["--model=o/b"]));
         assert_eq!(model(Kind::Pi, &s(&["--model", "o/b"])), Some("o/b"));
         assert_eq!(model(Kind::OpenCode, &[]), Some(m));
         assert_eq!(model(Kind::Claude, &[]), None);

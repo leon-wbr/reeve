@@ -14,4 +14,9 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 python3 -m unittest discover -s bench -p 'test_*.py'
+if command -v node >/dev/null; then
+    node --test src/agents/pi-guard.test.ts
+else
+    echo "ci-local: node not installed, Pi guard rules skipped" >&2
+fi
 echo "ci-local: ok"

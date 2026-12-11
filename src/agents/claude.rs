@@ -13,6 +13,7 @@ impl Agent for Claude {
             herdr_kind: "claude",
             package: "@anthropic-ai/claude-code",
             has_hooks: true,
+            guarded: false,
             needs_wake_line: false,
             bg: Bg::Session,
             default_model: None,

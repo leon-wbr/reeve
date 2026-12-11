@@ -38,6 +38,9 @@ pub struct Caps {
     pub package: &'static str,
     /// Whether `reeve setup` installs hooks in it (`claude` and `codex` only).
     pub has_hooks: bool,
+    /// Whether reeve loads its own guard into it, the CLI having no permission prompts (Pi);
+    /// reeve starts it only when the guard installs.
+    pub guarded: bool,
     /// Whether an idle pane needs a line typed in (all but Claude's Monitor-woken pane).
     pub needs_wake_line: bool,
     pub bg: Bg,

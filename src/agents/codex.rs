@@ -14,6 +14,7 @@ impl Agent for Codex {
             herdr_kind: "codex",
             package: "@openai/codex",
             has_hooks: true,
+            guarded: false,
             needs_wake_line: true,
             bg: Bg::Exec,
             default_model: None,

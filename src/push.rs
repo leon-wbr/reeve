@@ -117,7 +117,7 @@ fn deliver(store: &Store, w: &Worker) -> io::Result<()> {
     if store.has(&id) {
         return Ok(());
     }
-    let report = fs::read_to_string(&w.report)?;
+    let report = crate::agents::pi::with_guard_note(fs::read_to_string(&w.report)?, &w.report);
     let to = w.parent.as_deref().unwrap_or_default();
     let mut m = msg::compose(
         &w.name,

@@ -319,6 +319,17 @@ pub fn unchecked_flag(kind: Kind, args: &[String]) -> Option<String> {
     None
 }
 
+/// Why reeve won't start `kind` with the report at `report`: it is guarded and its guard can't
+/// be installed, so it would run on the host and never ask.
+pub fn unguarded(kind: Kind, report: &Path) -> Option<String> {
+    if !kind.agent().caps().guarded {
+        return None;
+    }
+    crate::agents::pi::install_guard(report).err().map(|e| {
+        format!("{kind} has no permission prompts and reeve can't install its guard ({e}), so it won't start one that never asks")
+    })
+}
+
 /// Why reeve won't pass `flag` to an agent on the host.
 pub fn unchecked_refusal(flag: &str) -> String {
     format!(
