@@ -147,8 +147,9 @@ pub trait Agent {
             })
     }
 
-    /// Extra shell line before the agent, beyond the key line; OpenCode's permission export.
-    fn launch_extra(&self, _dirs: &[&Path]) -> Option<String> {
+    /// Extra shell line before the agent, beyond the key line; OpenCode's permission export
+    /// and its helper-model settings, pinned to `model` when one is given.
+    fn launch_extra(&self, _dirs: &[&Path], _model: Option<&str>) -> Option<String> {
         None
     }
 }
@@ -305,6 +306,43 @@ mod test {
                 caps.default_model,
                 "{kind} model"
             );
+            // Only OpenCode exports extra config, and only with a model does it pin helpers.
+            let extra =
+                agent.launch_extra(&[Path::new("/st/reeve")], crate::workers::model(kind, &[]));
+            let unpinned = agent.launch_extra(&[], None);
+            if kind == Kind::OpenCode {
+                let m = crate::workers::model(kind, &[]).unwrap();
+                let extra = extra.unwrap();
+                assert!(extra.contains("OPENCODE_PERMISSION"), "{kind}: {extra}");
+                assert!(extra.contains("OPENCODE_CONFIG_CONTENT"), "{kind}: {extra}");
+                assert!(
+                    extra.contains(r#""title":{"disable":true}"#),
+                    "{kind}: {extra}"
+                );
+                assert!(
+                    extra.contains(r#""title":{"disabled":true}"#),
+                    "{kind}: {extra}"
+                );
+                assert!(
+                    extra.contains(&format!(r#""summary":{{"model":"{m}"}}"#)),
+                    "{kind}: {extra}"
+                );
+                assert!(
+                    extra.contains(&format!(r#""compaction":{{"model":"{m}"}}"#)),
+                    "{kind}: {extra}"
+                );
+                assert!(
+                    extra.contains(&format!(r#""small_model":"{m}""#)),
+                    "{kind}: {extra}"
+                );
+                let unpinned = unpinned.unwrap();
+                assert!(unpinned.contains(r#""disable":true"#), "{kind}: {unpinned}");
+                assert!(!unpinned.contains("\"model\":"), "{kind}: {unpinned}");
+                assert!(!unpinned.contains("small_model"), "{kind}: {unpinned}");
+            } else {
+                assert_eq!(extra, None, "{kind}");
+                assert_eq!(unpinned, None, "{kind}");
+            }
         }
         let mut sorted = bins.clone();
         sorted.sort();
