@@ -1,7 +1,9 @@
 //! `reeve usage`: how much of the plan limits (weekly, and 5-hour where there is one) Claude Code and Codex have used,
 //! read from what each CLI already exposes. Claude Code hands its statusline command the
 //! `rate_limits` it got with its last answer; `reeve usage record` keeps a copy. Codex answers
-//! `account/rateLimits/read` in `codex app-server`.
+//! `account/rateLimits/read` in `codex app-server`. When an OpenRouter key is available, its own
+//! row shows the key's tier, free-model requests today and credit spend this month against its
+//! limit, from `GET /api/v1/key` (see [`openrouter`]).
 
 use crate::msg::{fmt_utc, parse_utc};
 use crate::workers::Kind;
@@ -16,6 +18,12 @@ use std::time::Duration;
 /// A Claude snapshot older than this says so: no Claude Code session has answered since.
 pub const STALE_SECS: u64 = 15 * 60;
 const CODEX_TIMEOUT: Duration = Duration::from_secs(20);
+const OPENROUTER_TIMEOUT: Duration = Duration::from_secs(20);
+const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/key";
+const OPENROUTER_SOURCE: &str = "OpenRouter, GET /api/v1/key";
+/// The Keychain item OpenCode and Pi workers read their OpenRouter key from; the same service
+/// name their shells use (see `docs/opencode-pi.md`), kept here so `usage` need not lean on `run`.
+const OPENROUTER_KEYCHAIN_SERVICE: &str = "openrouter-api-key";
 
 /// One plan window a provider reports: `session` (the 5-hour one) or `weekly`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -101,6 +109,21 @@ impl Limit {
     }
 }
 
+/// OpenRouter only: free-model requests today, against the daily free allowance.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FreeToday {
+    pub used: u64,
+    pub limit: u64,
+}
+
+/// OpenRouter only: credit spend this month, against the key's monthly limit when it has one.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MonthlySpend {
+    pub usage_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit_usd: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Reading {
     pub agent: &'static str,
@@ -112,6 +135,12 @@ pub struct Reading {
     pub limit_reached: Option<String>,
     /// Only the windows the provider has.
     pub windows: Vec<Window>,
+    /// OpenRouter only: free-model requests today.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_today: Option<FreeToday>,
+    /// OpenRouter only: credit spend this month against the key limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monthly_spend: Option<MonthlySpend>,
     /// Why nothing could be read at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unknown: Option<String>,
@@ -129,6 +158,8 @@ impl Reading {
             plan: None,
             limit_reached: None,
             windows: vec![],
+            free_today: None,
+            monthly_spend: None,
             unknown: Some(why.into()),
             read_at: None,
             stale: false,
@@ -204,6 +235,8 @@ pub fn claude_from(snap: &Value, now: u64, source: &str) -> Reading {
         .into_iter()
         .flatten()
         .collect(),
+        free_today: None,
+        monthly_spend: None,
         unknown: None,
         read_at: at.map(fmt_utc),
         stale: at.is_none_or(|a| now.saturating_sub(a) > STALE_SECS),
@@ -283,6 +316,8 @@ pub fn codex_from(result: &Value, now: u64) -> Reading {
             .into_iter()
             .flatten()
             .collect(),
+        free_today: None,
+        monthly_spend: None,
         unknown: None,
         read_at: Some(fmt_utc(now)),
         stale: false,
@@ -355,6 +390,214 @@ pub fn codex(now: u64) -> Reading {
         Ok(result) => codex_from(&result, now),
         Err(why) => Reading::unknown("codex", "codex app-server, account/rateLimits/read", &why),
     }
+}
+
+fn count(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// OpenRouter's numbers from a `GET /api/v1/key` reply, read at `now`: its tier as the plan
+/// (`free tier` or `credits`), free-model requests today and credit spend this month.
+pub fn openrouter_from(result: &Value, now: u64) -> Reading {
+    let data = result.get("data").unwrap_or(result);
+    if let Some(e) = result.get("error").or_else(|| data.get("error")) {
+        let msg = e["message"].as_str().filter(|m| !m.is_empty());
+        let code = e["code"]
+            .as_u64()
+            .map(|c| c.to_string())
+            .or_else(|| e["code"].as_str().map(str::to_string));
+        let why = match (code, msg) {
+            (Some(c), Some(m)) => format!("HTTP {c}: {m}"),
+            (Some(c), None) => format!("HTTP {c}"),
+            (None, Some(m)) => m.to_string(),
+            (None, None) => "OpenRouter returned an error".to_string(),
+        };
+        return Reading::unknown("openrouter", OPENROUTER_SOURCE, &why);
+    }
+    let known = data.is_object()
+        && [
+            "is_free_tier",
+            "usage_monthly",
+            "usage",
+            "free_model_daily_requests",
+            "limit",
+        ]
+        .iter()
+        .any(|k| data.get(*k).is_some_and(|v| !v.is_null()));
+    if !known {
+        return Reading::unknown(
+            "openrouter",
+            OPENROUTER_SOURCE,
+            "OpenRouter reply had no key data",
+        );
+    }
+    let free_today = data.get("free_model_daily_requests").and_then(|f| {
+        Some(FreeToday {
+            used: count(&f["used"])?,
+            limit: count(&f["limit"])?,
+        })
+    });
+    let monthly_spend = data["usage_monthly"]
+        .as_f64()
+        .or_else(|| data["usage"].as_f64())
+        .map(|usage_usd| MonthlySpend {
+            usage_usd,
+            limit_usd: data["limit"].as_f64(),
+        });
+    Reading {
+        agent: "openrouter",
+        plan: Some(
+            if data["is_free_tier"].as_bool().unwrap_or(false) {
+                "free tier"
+            } else {
+                "credits"
+            }
+            .into(),
+        ),
+        limit_reached: None,
+        windows: vec![],
+        free_today,
+        monthly_spend,
+        unknown: None,
+        read_at: Some(fmt_utc(now)),
+        stale: false,
+        source: OPENROUTER_SOURCE.into(),
+    }
+}
+
+/// The OpenRouter key to read with: the environment's if it names one, else the Keychain's.
+/// Trimmed; empty counts as unset. The key is only ever held in memory here.
+fn openrouter_key_from(env: Option<String>, keychain: Option<String>) -> Option<String> {
+    [env, keychain]
+        .into_iter()
+        .flatten()
+        .map(|k| k.trim().to_string())
+        .find(|k| !k.is_empty())
+}
+
+fn keychain_key() -> Option<String> {
+    let out = Command::new("security")
+        .args([
+            "find-generic-password",
+            "-s",
+            OPENROUTER_KEYCHAIN_SERVICE,
+            "-w",
+        ])
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn openrouter_key() -> Option<String> {
+    let env = std::env::var("OPENROUTER_API_KEY").ok();
+    let has_env = env.as_deref().is_some_and(|v| !v.trim().is_empty());
+    openrouter_key_from(env, (!has_env).then(keychain_key).flatten())
+}
+
+/// Splits the body from the HTTP status `curl -w` appends after a `\n`.
+fn split_http_code(out: &str) -> (&str, Option<u32>) {
+    let out = out.trim_end();
+    match out.rsplit_once('\n') {
+        Some((body, code)) if !code.is_empty() && code.chars().all(|c| c.is_ascii_digit()) => {
+            (body, code.parse().ok())
+        }
+        _ => (out, None),
+    }
+}
+
+/// Asks OpenRouter for the key's own numbers. The key goes on the `Authorization` header curl
+/// reads from stdin (`-H @-`), so it is never in curl's arguments.
+fn openrouter_query(key: &str, timeout: Duration) -> Result<Value, String> {
+    let secs = timeout.as_secs().to_string();
+    let mut child = Command::new("curl")
+        .args([
+            "-sS",
+            "--max-time",
+            &secs,
+            "-H",
+            "@-",
+            "-w",
+            "\n%{http_code}",
+            OPENROUTER_URL,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => "curl is not on PATH".to_string(),
+            _ => format!("OpenRouter request didn't start: {e}"),
+        })?;
+    let sent = {
+        let mut stdin = child.stdin.take().expect("piped");
+        let r = stdin.write_all(format!("Authorization: Bearer {key}\n").as_bytes());
+        drop(stdin);
+        r
+    };
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("OpenRouter request: {e}"))?;
+    sent.map_err(|e| format!("OpenRouter request: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let why = err
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("");
+        return Err(if why.is_empty() {
+            format!("curl exited with {}", out.status)
+        } else {
+            why.to_string()
+        });
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (body, code) = split_http_code(&text);
+    let v: Value =
+        serde_json::from_str(body).map_err(|_| "OpenRouter reply wasn't JSON".to_string())?;
+    if let Some(code) = code.filter(|c| *c >= 400) {
+        return Err(match v["error"]["message"].as_str() {
+            Some(m) if !m.is_empty() => format!("HTTP {code}: {m}"),
+            _ => format!("HTTP {code}"),
+        });
+    }
+    if let Some(e) = v.get("error") {
+        let msg = e["message"].as_str().filter(|m| !m.is_empty());
+        let ecode = e["code"]
+            .as_u64()
+            .map(|c| c.to_string())
+            .or_else(|| e["code"].as_str().map(str::to_string));
+        return Err(match (ecode, msg) {
+            (Some(c), Some(m)) => format!("HTTP {c}: {m}"),
+            (Some(c), None) => format!("HTTP {c}"),
+            (None, Some(m)) => m.to_string(),
+            (None, None) => "OpenRouter returned an error".to_string(),
+        });
+    }
+    Ok(v)
+}
+
+fn openrouter_reading(result: Result<Value, String>, now: u64) -> Reading {
+    match result {
+        Ok(v) => openrouter_from(&v, now),
+        Err(why) => Reading::unknown("openrouter", OPENROUTER_SOURCE, &why),
+    }
+}
+
+/// OpenRouter's reading when a key is available (`OPENROUTER_API_KEY`, else the Keychain item
+/// `openrouter-api-key`); `None`, and so no row at all, when there is no key.
+pub fn openrouter(now: u64) -> Option<Reading> {
+    let key = openrouter_key()?;
+    Some(openrouter_reading(
+        openrouter_query(&key, OPENROUTER_TIMEOUT),
+        now,
+    ))
 }
 
 /// Why a harness can't take new work at `now`: Codex says its limit is reached, or a window it
@@ -440,11 +683,21 @@ pub fn start_check(agent: Kind) -> Result<Option<String>, String> {
 pub fn read(agent: Option<Kind>, now: u64) -> Vec<Reading> {
     let want = |k| agent.is_none_or(|a| a == k);
     let claude = want(Kind::Claude).then(|| std::thread::spawn(move || claude(now)));
+    // OpenRouter is a provider row, not an agent: it rides along on a bare `reeve usage` and on
+    // the OpenCode/Pi filters whose workers spend from it, never on a Claude or Codex filter.
+    let openrouter = matches!(agent, None | Some(Kind::OpenCode | Kind::Pi))
+        .then(|| std::thread::spawn(move || openrouter(now)));
     let codex = want(Kind::Codex).then(|| codex(now));
     claude
         .map(|h| h.join().expect("claude reading"))
         .into_iter()
         .chain(codex)
+        .chain(
+            openrouter
+                .map(|h| h.join().expect("openrouter reading"))
+                .into_iter()
+                .flatten(),
+        )
         .collect()
 }
 
@@ -466,18 +719,27 @@ fn left(secs: u64) -> String {
     }
 }
 
-/// One line per agent: `claude  week 89% (resets in 1d4h)  read 2m ago`; a provider shows only
-/// the windows it has.
+/// `$50` for a whole-dollar limit, `$12.50` otherwise: the limit half of a spend part.
+fn money(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("${v:.0}")
+    } else {
+        format!("${v:.2}")
+    }
+}
+
+/// One line per agent: `claude  plan Ultra  week 89% (resets in 1d4h)  read 2m ago`; a provider
+/// shows only the windows it has.
 pub fn render(r: &Reading, now: u64) -> String {
     let head = format!("{:<6}  ", r.agent)
         + &r.plan
             .as_ref()
-            .map(|p| format!("{p}  "))
+            .map(|p| format!("plan {p}  "))
             .unwrap_or_default();
     if let Some(why) = &r.unknown {
         return format!("{head}unknown: {why}");
     }
-    let parts: Vec<String> = r
+    let mut parts: Vec<String> = r
         .windows
         .iter()
         .map(|w| {
@@ -496,6 +758,17 @@ pub fn render(r: &Reading, now: u64) -> String {
             }
         })
         .collect();
+    if let Some(f) = &r.free_today {
+        parts.push(format!("free {}/{} today", f.used, f.limit));
+    }
+    if let Some(m) = &r.monthly_spend {
+        parts.push(match m.limit_usd {
+            Some(limit) if limit > 0.0 => {
+                format!("${:.2} of {}/month", m.usage_usd, money(limit))
+            }
+            _ => format!("${:.2}/month", m.usage_usd),
+        });
+    }
     let read = match r.read_at.as_deref().and_then(parse_utc) {
         Some(t) if now.saturating_sub(t) < 5 => "read now".to_string(),
         Some(t) => format!("read {} ago", crate::msg::age(now.saturating_sub(t))),
@@ -511,33 +784,56 @@ pub fn render(r: &Reading, now: u64) -> String {
 
 /// Each selected window a reading knows that is over its limit, as `codex weekly 40% is over
 /// 30%`. A limit with a provider prefix beats a bare one; a provider without the window is skipped.
+/// OpenRouter's daily free requests and monthly spend are windows of their own, so only
+/// [`WindowSel::All`] checks them; a bare limit applies to them, a `claude=`/`codex=` one does not.
 pub fn over(readings: &[Reading], limits: &[Limit], sel: WindowSel) -> Vec<String> {
     readings
         .iter()
         .flat_map(|r| {
-            let kind = if r.agent == "claude" {
-                Kind::Claude
-            } else {
-                Kind::Codex
+            let kind = match r.agent {
+                "claude" => Some(Kind::Claude),
+                "codex" => Some(Kind::Codex),
+                _ => None,
             };
-            let max = limits
-                .iter()
-                .rev()
-                .find(|l| l.agent == Some(kind))
-                .or_else(|| limits.iter().rev().find(|l| l.agent.is_none()))
-                .map(|l| l.percent);
-            r.windows.iter().filter_map(move |w| {
-                let (percent, max) = (w.percent?, max?);
-                (sel.includes(w.window) && percent > max).then(|| {
-                    format!(
-                        "{} {} {} is over {}",
-                        r.agent,
-                        w.labels().1,
-                        pct(percent),
-                        pct(max)
-                    )
+            let max = kind
+                .and_then(|k| {
+                    limits
+                        .iter()
+                        .rev()
+                        .find(|l| l.agent == Some(k))
+                        .map(|l| l.percent)
                 })
-            })
+                .or_else(|| {
+                    limits
+                        .iter()
+                        .rev()
+                        .find(|l| l.agent.is_none())
+                        .map(|l| l.percent)
+                });
+            let Some(max) = max else {
+                return Vec::new();
+            };
+            let checks = r
+                .windows
+                .iter()
+                .filter_map(|w| w.percent.map(|p| (w.window, w.labels().1, p)))
+                .chain(
+                    r.free_today
+                        .iter()
+                        .filter(|f| f.limit > 0)
+                        .map(|f| ("daily", "daily", 100.0 * f.used as f64 / f.limit as f64)),
+                )
+                .chain(r.monthly_spend.iter().filter_map(|m| {
+                    m.limit_usd
+                        .filter(|l| *l > 0.0)
+                        .map(|l| ("monthly", "monthly", 100.0 * m.usage_usd / l))
+                }));
+            checks
+                .filter(|&(window, _, percent)| sel.includes(window) && percent > max)
+                .map(move |(_, long, percent)| {
+                    format!("{} {} {} is over {}", r.agent, long, pct(percent), pct(max))
+                })
+                .collect()
         })
         .collect()
 }
@@ -686,13 +982,13 @@ mod tests {
         r.plan = claude_plan(&account);
         assert_eq!(
             render(&r, NOW),
-            "claude  Ultra  week 81% (resets in 1d1h)  read now"
+            "claude  plan Ultra  week 81% (resets in 1d1h)  read now"
         );
         let res = json!({"rateLimits": {"planType": "plus",
             "primary": {"usedPercent": 5, "windowDurationMins": 10080}}});
         let r = codex_from(&res, NOW);
         assert_eq!(r.plan.as_deref(), Some("plus"));
-        assert_eq!(render(&r, NOW), "codex   plus  week 5%  read now");
+        assert_eq!(render(&r, NOW), "codex   plan plus  week 5%  read now");
     }
 
     #[test]
@@ -810,5 +1106,132 @@ mod tests {
         assert_eq!(v["windows"][0]["window"], "weekly");
         assert_eq!(v["windows"][0]["percent"], 89.0);
         assert_eq!(v["stale"], false);
+    }
+
+    #[test]
+    fn openrouter_reply_shows_its_tier_free_requests_and_monthly_spend() {
+        // Obviously fake values, in the shape `GET /api/v1/key` answers.
+        let paid = json!({"data": {
+            "is_free_tier": false,
+            "limit": 50,
+            "limit_remaining": 50,
+            "limit_reset": "monthly",
+            "usage": 0,
+            "usage_daily": 0,
+            "usage_weekly": 0,
+            "usage_monthly": 0,
+            "free_model_daily_requests": {"used": 68, "limit": 1000, "remaining": 932},
+        }});
+        let r = openrouter_from(&paid, NOW);
+        assert_eq!(r.agent, "openrouter");
+        assert_eq!(r.plan.as_deref(), Some("credits"));
+        assert_eq!(
+            r.free_today,
+            Some(FreeToday {
+                used: 68,
+                limit: 1000
+            })
+        );
+        assert_eq!(
+            r.monthly_spend,
+            Some(MonthlySpend {
+                usage_usd: 0.0,
+                limit_usd: Some(50.0)
+            })
+        );
+        assert_eq!(
+            render(&r, NOW),
+            "openrouter  plan credits  free 68/1000 today  $0.00 of $50/month  read now"
+        );
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["free_today"]["used"], 68);
+        assert_eq!(v["free_today"]["limit"], 1000);
+        assert_eq!(v["monthly_spend"]["usage_usd"], 0.0);
+        assert_eq!(v["monthly_spend"]["limit_usd"], 50.0);
+
+        let free = json!({"data": {
+            "is_free_tier": true,
+            "limit": null,
+            "usage_monthly": 0,
+            "free_model_daily_requests": {"used": 68, "limit": 1000, "remaining": 932},
+        }});
+        let r = openrouter_from(&free, NOW);
+        assert_eq!(r.plan.as_deref(), Some("free tier"));
+        assert_eq!(
+            render(&r, NOW),
+            "openrouter  plan free tier  free 68/1000 today  $0.00/month  read now"
+        );
+
+        let frac = json!({"data": {
+            "is_free_tier": false,
+            "limit": 12.5,
+            "usage_monthly": 1.234,
+            "free_model_daily_requests": {"used": 1, "limit": 1000},
+        }});
+        let line = render(&openrouter_from(&frac, NOW), NOW);
+        assert!(line.contains("$1.23 of $12.50/month"), "{line}");
+    }
+
+    #[test]
+    fn no_openrouter_key_means_no_key_to_read_with() {
+        assert_eq!(openrouter_key_from(None, None), None);
+        assert_eq!(
+            openrouter_key_from(None, Some("  keychain-key\n".into())),
+            Some("keychain-key".into())
+        );
+        assert_eq!(
+            openrouter_key_from(Some(" env-key ".into()), Some("keychain-key".into())),
+            Some("env-key".into())
+        );
+        assert_eq!(
+            openrouter_key_from(Some("   ".into()), Some("keychain-key".into())),
+            Some("keychain-key".into())
+        );
+        assert_eq!(openrouter_key_from(Some(String::new()), None), None);
+    }
+
+    #[test]
+    fn an_openrouter_failure_is_one_unknown() {
+        let r = openrouter_reading(Err("HTTP 401: Invalid API key".into()), NOW);
+        assert_eq!(
+            render(&r, NOW),
+            "openrouter  unknown: HTTP 401: Invalid API key"
+        );
+        let e = json!({"error": {"message": "Invalid API key", "code": 401}});
+        assert_eq!(
+            render(&openrouter_from(&e, NOW), NOW),
+            "openrouter  unknown: HTTP 401: Invalid API key"
+        );
+        let r = openrouter_from(&json!({"data": {}}), NOW);
+        assert!(
+            render(&r, NOW).contains("unknown: OpenRouter reply had no key data"),
+            "{}",
+            render(&r, NOW)
+        );
+        assert_eq!(split_http_code("{\"a\":1}\n401"), ("{\"a\":1}", Some(401)));
+        assert_eq!(split_http_code("{\"a\":1}"), ("{\"a\":1}", None));
+    }
+
+    #[test]
+    fn openrouter_daily_and_monthly_are_checked_only_under_all() {
+        let r = openrouter_from(
+            &json!({"data": {
+                "is_free_tier": false,
+                "limit": 50,
+                "usage_monthly": 45,
+                "free_model_daily_requests": {"used": 950, "limit": 1000},
+            }}),
+            NOW,
+        );
+        assert!(over(std::slice::from_ref(&r), &[lim("80")], WindowSel::Weekly).is_empty());
+        assert_eq!(
+            over(std::slice::from_ref(&r), &[lim("80")], WindowSel::All),
+            [
+                "openrouter daily 95% is over 80%",
+                "openrouter monthly 90% is over 80%"
+            ]
+        );
+        // A claude=/codex= prefix does not apply to OpenRouter.
+        assert!(over(&[r], &[lim("claude=80"), lim("codex=80")], WindowSel::All).is_empty());
     }
 }

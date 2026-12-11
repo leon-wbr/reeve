@@ -23,6 +23,8 @@ security add-generic-password -a "$USER" -s openrouter-api-key -w
 
 If `OPENROUTER_API_KEY` isn't set, the worker's own shell runs `security find-generic-password -s openrouter-api-key -w` into it just before the agent starts, so reeve never handles the key. A key the agent stored itself (`opencode auth login`, `pi auth login openrouter --api-key`) works too. With none of these, `reeve run` stops before opening a tab and says so. reeve checks without reading the key: whether the variable is set, whether the Keychain item exists, and the agent's own check (`opencode models openrouter`, `pi auth check --provider openrouter`).
 
+`reeve usage` shows that key's OpenRouter usage too, when a key is available: an `openrouter` row with its tier (`free tier` or `credits`), free-model requests today and credit spend this month against the key limit, or `unknown` and why when the read fails.
+
 ## How they run
 
 - **Herdr only.** Both run in their own Herdr tab, started with `herdr agent start --kind opencode` or `--kind pi`. Herdr recognises both and reports `agent_status`, which reeve maps to running, idle and blocked as for Claude, so `reeve ls`, `watch`, `waiting` and `report` work unchanged. Outside Herdr, `reeve run --name` refuses them. Neither has a background session reeve could follow, and `opencode run` or `pi -p` would run a worker nobody can see or answer.
