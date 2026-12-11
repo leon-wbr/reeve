@@ -16,6 +16,7 @@ impl Agent for OpenCode {
             herdr_kind: "opencode",
             package: "opencode-ai",
             has_hooks: false,
+            guarded: false,
             needs_wake_line: true,
             bg: Bg::PaneOnly,
             default_model: Some(crate::workers::FREE_MODEL),

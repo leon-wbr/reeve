@@ -814,6 +814,17 @@ pub fn main() -> ExitCode {
                 if let Some(why) = run::missing_key(kind, &args) {
                     return Err(io::Error::other(why));
                 }
+                let mut args = workers::with_model(kind, &args);
+                if kind.agent().caps().guarded {
+                    // A foreground Pi gets the guard too, its blocks logged as `pi-run`'s.
+                    let report = workers()?.report_path("pi-run");
+                    if let Some(why) = run::unguarded(kind, &report) {
+                        return Err(io::Error::other(why));
+                    }
+                    let inbox = crate::msg::home().ok();
+                    let guard = agents::pi::guard_args(&report, inbox.as_deref());
+                    args.splice(0..0, guard);
+                }
                 let mut cmd = Command::new(kind.bin());
                 if kind != workers::Kind::Codex {
                     cmd = Command::new("sh");
@@ -821,7 +832,7 @@ pub fn main() -> ExitCode {
                         .arg(format!("{}; exec \"$0\" \"$@\"", run::launch_line(kind, &[], &args)))
                         .arg(kind.bin());
                 }
-                cmd.args(workers::with_model(kind, &args))
+                cmd.args(&args)
                     .status().map(|s| s.code().unwrap_or(1))
             }),
         },
