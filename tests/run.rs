@@ -1412,6 +1412,17 @@ fn send_refuses_an_unknown_local_name_and_queues_for_a_worker() {
     assert_eq!(msgs[0]["body"], "please rebase");
 }
 
+/// A follow's output after its first line, which must say it follows `whose` inbox.
+fn followed(out: &[u8], whose: &str) -> String {
+    let out = String::from_utf8_lossy(out);
+    let (first, rest) = out.split_once('\n').unwrap_or((&out, ""));
+    assert!(
+        first.starts_with(&format!("reeve: following inbox of {whose}")),
+        "{out}"
+    );
+    rest.to_string()
+}
+
 #[test]
 fn follow_prints_each_message_for_the_calling_worker_once() {
     let (d, project, _elsewhere) = dirs();
@@ -1431,7 +1442,7 @@ fn follow_prints_each_message_for_the_calling_worker_once() {
             &[("HERDR_PANE_ID", "p-a")],
         );
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        String::from_utf8_lossy(&o.stdout).into_owned()
+        followed(&o.stdout, "a")
     };
     let out = follow();
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -1500,7 +1511,7 @@ fn a_busy_worker_sees_its_messages_at_its_next_tool_call_once() {
         &["inbox", "--follow", "--rounds", "1"],
         &[("HERDR_PANE_ID", "p-a")],
     );
-    assert_eq!(String::from_utf8_lossy(&o.stdout), "");
+    assert_eq!(followed(&o.stdout, "a"), "");
     // Another worker's hook doesn't see it.
     reeve(&root, &project, &["send", "a", "again"]);
     assert_eq!(
@@ -1543,7 +1554,7 @@ fn ls_shows_unread_messages_and_a_worker_is_told_to_follow_its_inbox_at_start() 
     };
     let me = brief("p-a");
     assert!(me.contains("You are worker a"), "{me}");
-    assert!(me.contains("`reeve inbox --follow`"), "{me}");
+    assert!(me.contains("`reeve inbox --follow --to a`"), "{me}");
     assert!(me.contains("Monitor") && me.contains("1800000"), "{me}");
     assert!(!brief("p-user").contains("You are worker"));
 }
@@ -1742,7 +1753,7 @@ fn a_report_reaches_the_session_that_started_the_worker_once_whenever_it_looks()
             &boss,
         );
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        String::from_utf8_lossy(&o.stdout).into_owned()
+        followed(&o.stdout, "session-s-boss")
     };
     // Busy: the parent isn't following while the worker finishes; nothing is lost meanwhile.
     assert_eq!(follow(), "");
@@ -1850,7 +1861,7 @@ fn a_handoff_passes_the_parent_on_takes_over_the_workers_and_reports_the_predece
             &["inbox", "--follow", "--rounds", "1"],
             &[("CLAUDE_CODE_SESSION_ID", "s-boss")],
         );
-        String::from_utf8_lossy(&o.stdout).into_owned()
+        followed(&o.stdout, "session-s-boss")
     };
     let out = follow();
     assert!(
