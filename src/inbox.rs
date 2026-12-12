@@ -251,7 +251,7 @@ pub fn context(ms: &[Value]) -> String {
 pub fn start_hint(name: &str, kind: crate::workers::Kind) -> String {
     match kind {
         crate::workers::Kind::Claude => format!(
-            "reeve: You are worker {name}. Now start the Monitor tool on `reeve inbox --follow` \
+            "reeve: You are worker {name}. Now start the Monitor tool on `reeve inbox --follow --to {name}` \
              (timeout_ms 1800000) and start it again each time it expires: each line is a message \
              sent to you with `reeve send {name}`, which you act on. Busy, you also get them at \
              your next tool call."
@@ -263,6 +263,40 @@ pub fn start_hint(name: &str, kind: crate::workers::Kind) -> String {
              woken only by a message."
         ),
     }
+}
+
+/// The addresses `reeve inbox --follow` reads and the line it starts with: `to` alone when
+/// given, else the named worker this session is and its session's own address. With neither,
+/// it would read nobody's inbox, so it is an error.
+pub fn follow_targets(
+    to: Option<String>,
+    worker: Option<String>,
+    session: Option<String>,
+) -> Result<(Vec<String>, String), String> {
+    let (names, unnamed) = match to {
+        Some(to) => (vec![to], false),
+        None => (
+            worker.iter().chain(&session).cloned().collect(),
+            worker.is_none(),
+        ),
+    };
+    let line = match names.as_slice() {
+        [] => {
+            return Err(
+                "this session is no named worker reeve knows and has no session id; pass --to NAME"
+                    .into(),
+            );
+        }
+        [one] => format!("reeve: following inbox of {one}"),
+        [one, rest @ ..] => format!("reeve: following inbox of {one} (and {})", rest.join(", ")),
+    };
+    let line = match unnamed {
+        true => format!(
+            "{line}: this session is no named worker reeve knows; if it is one, pass --to NAME"
+        ),
+        false => line,
+    };
+    Ok((names, line))
 }
 
 /// How often `follow` checks whether anything it reads changed.
@@ -399,6 +433,30 @@ mod tests {
         let m = msg::compose(from, to, body, None, None, at).unwrap();
         msg::write_atomic(&s.inbox(), &m).unwrap();
         m
+    }
+
+    #[test]
+    fn a_follow_says_whose_inbox_it_reads_and_refuses_to_read_nobodys() {
+        let s = |v: &str| Some(v.to_string());
+        let (names, start) = follow_targets(None, s("main-1"), s("session-e0")).unwrap();
+        assert_eq!(names, ["main-1", "session-e0"]);
+        assert_eq!(start, "reeve: following inbox of main-1 (and session-e0)");
+        let (names, start) = follow_targets(s("fix-a"), s("main-1"), s("session-e0")).unwrap();
+        assert_eq!(names, ["fix-a"]);
+        assert_eq!(start, "reeve: following inbox of fix-a");
+        // A session that is no worker still gets the reports of workers it started.
+        let (names, start) = follow_targets(None, None, s("session-e0")).unwrap();
+        assert_eq!(names, ["session-e0"]);
+        assert!(start.contains("following inbox of session-e0"), "{start}");
+        assert!(start.contains("--to NAME"), "{start}");
+        let err = follow_targets(None, None, None).unwrap_err();
+        assert!(err.contains("--to NAME"), "{err}");
+    }
+
+    #[test]
+    fn the_start_hint_names_the_worker_to_follow() {
+        let hint = start_hint("fix-a", crate::workers::Kind::Claude);
+        assert!(hint.contains("`reeve inbox --follow --to fix-a`"), "{hint}");
     }
 
     #[test]
