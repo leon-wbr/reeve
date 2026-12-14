@@ -9,9 +9,11 @@ pub mod events;
 mod feedback;
 mod handoff;
 mod heavy;
+mod hop;
 mod inbox;
 pub mod mem;
 mod msg;
+mod nudge;
 mod openrouter_key;
 mod push;
 mod remote;
@@ -270,6 +272,49 @@ enum Top {
         /// Close the tab but keep the worktree, with its ignored files
         #[arg(long)]
         preserve: bool,
+    },
+    /// Join another Wi-Fi network, run a command there, and always rejoin home (macOS). Exits
+    /// with the command's code once the API answers again; 2 if the network couldn't be joined,
+    /// 3 if home or the API didn't come back
+    Hop {
+        /// The network to join
+        #[arg(long)]
+        ssid: String,
+        /// The Keychain item (`security add-generic-password -s ITEM`) with its password;
+        /// without it, macOS must know the network already
+        #[arg(long, value_name = "ITEM")]
+        keychain: Option<String>,
+        /// The network to come back to [default: the one the interface is on now]
+        #[arg(long)]
+        home: Option<String>,
+        /// The Keychain item with the home network's password
+        #[arg(long, value_name = "ITEM")]
+        home_keychain: Option<String>,
+        #[arg(long, default_value = "en0")]
+        interface: String,
+        /// Seconds to wait before leaving, so the turn that started the hop can end
+        #[arg(long, default_value_t = 30)]
+        delay: u64,
+        /// Seconds the command may run away from home before it is stopped
+        #[arg(long, default_value_t = 180)]
+        cap: u64,
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
+    /// Rejoin home if hop PID dies or runs over; `reeve hop` starts this in the background
+    #[command(hide = true)]
+    HopGuard {
+        pid: u32,
+        #[arg(long)]
+        away: String,
+        #[arg(long)]
+        home: String,
+        #[arg(long)]
+        home_keychain: Option<String>,
+        #[arg(long)]
+        interface: String,
+        #[arg(long)]
+        within: u64,
     },
     /// Bring up a worker that `reeve run` registered; it runs this in the background
     #[command(hide = true)]
@@ -956,6 +1001,45 @@ pub fn main() -> ExitCode {
             ev.worker = Some(next.clone());
             workers().map(|r| handoff::follow(&r, &next)).map(|_| 0)
         }
+        Top::Hop {
+            ssid,
+            keychain,
+            home,
+            home_keychain,
+            interface,
+            delay,
+            cap,
+            cmd,
+        } => hop::main(
+            hop::Args {
+                away: hop::Net { ssid, keychain },
+                home: home.map(|ssid| hop::Net {
+                    ssid,
+                    keychain: home_keychain,
+                }),
+                interface,
+                delay,
+                cap,
+            },
+            &cmd,
+        ),
+        Top::HopGuard {
+            pid,
+            away,
+            home,
+            home_keychain,
+            interface,
+            within,
+        } => hop::guard(
+            pid,
+            &away,
+            hop::Net {
+                ssid: home,
+                keychain: home_keychain,
+            },
+            interface,
+            within,
+        ),
         Top::Autoclose { name } => {
             ev.worker = Some(name.clone());
             workers()

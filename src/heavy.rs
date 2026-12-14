@@ -1380,13 +1380,7 @@ fn tell(worker: &str, id: &str, job: &Job, code: i32) {
          `reeve heavy follow {id}` prints its output",
         job.label
     );
-    let now = crate::msg::now_secs();
-    let sent = crate::msg::Store::open().and_then(|s| {
-        let m = crate::msg::compose("local", worker, &body, None, Some(KEEP_MS / 1000), now)
-            .map_err(io::Error::other)?;
-        crate::msg::write_atomic(&s.inbox(), &m)
-    });
-    if let Err(err) = sent {
+    if let Err(err) = crate::inbox::note(worker, &body) {
         eprintln!("reeve heavy: could not tell {worker}: {err}");
     }
 }

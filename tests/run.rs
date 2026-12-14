@@ -107,7 +107,9 @@ fn reeve_with(dir: &Path, from: &Path, args: &[&str], env: &[(&str, &str)]) -> O
 }
 
 fn command(dir: &Path, from: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_reeve"));
+    // REEVE_BENCH_BIN runs a bench below against another build, such as the installed main.
+    let bin = std::env::var("REEVE_BENCH_BIN").unwrap_or(env!("CARGO_BIN_EXE_reeve").into());
+    let mut c = Command::new(bin);
     c.args(args)
         .current_dir(from)
         .env("PATH", fakes(dir))
@@ -1921,4 +1923,108 @@ fn a_prompt_file_that_cannot_be_read_starts_nothing() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("--prompt-file nope.md"), "{err}");
     assert!(read(root.join("claude.log")).is_empty());
+}
+
+#[test]
+fn the_follower_nudges_a_worker_stopped_on_an_api_error_once_the_api_answers() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"claude","agent_status":"idle"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pane-text"),
+        "⏺ Bash(cargo test)\n  ⎿  API Error: Can't reach the API server\n\n> \n",
+    )
+    .unwrap();
+    let o = reeve(
+        &root,
+        &project,
+        &["run", "--name", "w", "--pane", "--", "go"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    started(&root, "w");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = api.local_addr().unwrap().to_string();
+    let env = [
+        ("REEVE_NET_CHECK", addr.as_str()),
+        ("REEVE_AUTO_CLOSE", "1"),
+    ];
+    let mut follower = command(&root, &project, &["autoclose", "w"], &env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let nudge = "pane run p1 reeve: the API answers again.";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !read(root.join("herdr.log")).contains(nudge) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // A second pass inside the gap types nothing more.
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    let _ = follower.kill();
+    let _ = follower.wait();
+    let herdr = read(root.join("herdr.log"));
+    assert_eq!(herdr.matches(nudge).count(), 1, "{herdr}");
+}
+
+/// The outage replay for the nudge's benchmark: a worker stopped on an API error, its follower
+/// running, and the API back after a pass that found it down. Prints when a line was typed into
+/// its tab, or that nothing was within a minute, which leaves the nudge to the person or the
+/// orchestrator. `REEVE_BENCH_BIN=$(command -v reeve) cargo test --test run -- --ignored
+/// bench_nudge --nocapture` runs it against the installed build.
+#[test]
+#[ignore]
+fn bench_nudge_after_an_outage() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"claude","agent_status":"idle"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pane-text"),
+        "⏺ Bash(cargo test)\n  ⎿  API Error: Can't reach the API server\n\n> \n",
+    )
+    .unwrap();
+    let o = reeve(
+        &root,
+        &project,
+        &["run", "--name", "w", "--pane", "--", "go"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    started(&root, "w");
+    let down = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = down.local_addr().unwrap().to_string();
+    drop(down);
+    let env = [
+        ("REEVE_NET_CHECK", addr.as_str()),
+        ("REEVE_AUTO_CLOSE", "1"),
+    ];
+    let mut follower = command(&root, &project, &["autoclose", "w"], &env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(13));
+    let _api = std::net::TcpListener::bind(&addr).unwrap();
+    let back = std::time::Instant::now();
+    let typed = || read(root.join("herdr.log")).contains("pane run p1 ");
+    while !typed() && back.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = follower.kill();
+    let _ = follower.wait();
+    match typed() {
+        true => println!(
+            "bench nudge: typed {} ms after the API came back",
+            back.elapsed().as_millis()
+        ),
+        false => println!("bench nudge: nothing typed within 60 s; 1 intervention needed"),
+    }
 }
