@@ -91,6 +91,14 @@ pub fn send(
     Ok(0)
 }
 
+/// A message from reeve itself into a worker's inbox, kept for a day; returns its id.
+pub fn note(worker: &str, body: &str) -> io::Result<String> {
+    let m = msg::compose("local", worker, body, None, Some(86_400), msg::now_secs())
+        .map_err(io::Error::other)?;
+    msg::write_atomic(&Store::open()?.inbox(), &m)?;
+    Ok(msg::field(&m, "id").to_string())
+}
+
 /// How a message's origin reads: the box it came through is certain, its `from` is a claim.
 pub fn origin(m: &Value) -> String {
     let from = msg::field(m, "from");

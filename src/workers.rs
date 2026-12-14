@@ -1386,7 +1386,7 @@ pub fn wake(w: &Worker, newest: &str) -> bool {
     let Some(text) = w.agent.agent().wake_text(&msgs) else {
         return false;
     };
-    if stdout("herdr", ["pane", "run", &w.handle, &text]).is_err() {
+    if !type_in(w, &text) {
         return false;
     }
     let _ = fs::write(marker, newest);
@@ -1398,6 +1398,11 @@ pub fn wake(w: &Worker, newest: &str) -> bool {
         }
     }
     true
+}
+
+/// Types `text` and Enter into a pane worker's tab; says whether Herdr took it.
+pub fn type_in(w: &Worker, text: &str) -> bool {
+    w.backend == Backend::Pane && stdout("herdr", ["pane", "run", &w.handle, text]).is_ok()
 }
 
 /// How to stop a worker's agent by hand.

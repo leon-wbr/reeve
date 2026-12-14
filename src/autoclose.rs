@@ -237,8 +237,8 @@ pub fn spawn_follow(name: &str) -> io::Result<()> {
         .map(|_| ())
 }
 
-/// `reeve autoclose NAME`, started by `reeve run`: sweeps until the worker is closed, stays open
-/// for good, or an hour has passed without a report.
+/// `reeve autoclose NAME`, started by `reeve run`: nudges the worker after an API error, and
+/// sweeps until it is closed, stays open for good, or an hour has passed without a report.
 pub fn follow(r: &Registry, name: &str) {
     const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
     for _ in 0..(6 * 60 * 24) {
@@ -246,6 +246,7 @@ pub fn follow(r: &Registry, name: &str) {
         // The report reaches the parent first, with nobody running `ls` or `watch`.
         crate::push::quietly();
         let Ok(w) = r.get(name) else { return };
+        crate::nudge::pass(&w);
         // A message sent while it worked waits until it is back at its prompt.
         let newest = crate::msg::Store::open().ok().and_then(|s| {
             let unread = crate::inbox::for_worker(&s, name, workers::now());
