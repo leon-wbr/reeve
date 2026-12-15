@@ -1331,15 +1331,54 @@ pub fn why_idle(w: &Worker) -> Option<String> {
     idle_why(&tab_end(w)?)
 }
 
+// A collapsed queue exposes only the count. In the picker, ignore cursor movement.
+fn codex_question(tab: &str) -> Option<String> {
+    let mut lines = tab.lines().rev().map(str::trim);
+    while let Some(line) = lines.next() {
+        if line == "⇧← to answer" {
+            let count = lines.next()?.strip_prefix("? ")?;
+            let (n, label) = count.split_once(' ')?;
+            return (matches!(label, "question" | "questions") && n.parse::<usize>().ok()? > 0)
+                .then(|| count.to_owned());
+        }
+        if line.starts_with("enter submit") && line.contains("⌃] skip") {
+            return Some(
+                lines
+                    .skip_while(|l| l.is_empty())
+                    .take_while(|l| !l.is_empty())
+                    .map(|l| l.trim_start_matches('›').trim())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            );
+        }
+    }
+    None
+}
+
+fn pane_activity(w: &Worker, status: Agent, question: &mut Option<String>) -> Agent {
+    if w.agent == Kind::Codex && matches!(status, Agent::Working | Agent::Idle | Agent::Blocked) {
+        *question = tab_end(w).as_deref().and_then(codex_question);
+        if question.is_some() {
+            return Agent::Blocked;
+        }
+    }
+    status
+}
+
 pub fn agent(w: &Worker) -> Agent {
+    activity(w, &mut None)
+}
+
+fn activity(w: &Worker, question: &mut Option<String>) -> Agent {
     match (w.backend, w.agent) {
         (Backend::Pane, kind) => {
             let p = probe("herdr", ["pane", "get", &w.handle]);
-            pane_agent(
+            let status = pane_agent(
                 p.as_deref().map_err(|e| e.as_str()),
                 kind,
                 w.terminal.as_deref(),
-            )
+            );
+            pane_activity(w, status, question)
         }
         (Backend::Bg, Kind::Claude) => {
             let p = probe("claude", ["agents", "--json"]);
@@ -1372,10 +1411,14 @@ pub fn wake_due(woken: Option<&str>, newest: &str, needs: impl FnOnce() -> bool)
 /// Types the agent's wake text into `w`'s pane when [`wake_due`], for `reeve send` and the
 /// follower; says whether it did. Messages typed in whole are read.
 pub fn wake(w: &Worker, newest: &str) -> bool {
+    wake_with(w, newest, &mut None)
+}
+
+pub(crate) fn wake_with(w: &Worker, newest: &str, question: &mut Option<String>) -> bool {
     let marker = w.report.with_extension("woken");
     let woken = fs::read_to_string(&marker).ok();
     if !wake_due(woken.as_deref(), newest, || {
-        needs_wake(w, Agent::Idle) && needs_wake(w, agent(w))
+        needs_wake(w, Agent::Idle) && needs_wake(w, activity(w, question))
     }) {
         return false;
     }
@@ -1730,6 +1773,13 @@ pub fn brief(shown: &[(&str, State)], older: usize) -> String {
 /// disagree with its pane or registered session, as `mismatches.json` remembers. Codex has no
 /// such list (`codex agents` is a TUI), so its workers log none.
 pub(crate) fn states(all: &[Worker]) -> Vec<(State, bool)> {
+    states_with_questions(all, &mut HashMap::new())
+}
+
+fn states_with_questions(
+    all: &[Worker],
+    questions: &mut HashMap<String, String>,
+) -> Vec<(State, bool)> {
     let mut claude = None;
     let mut panes = None;
     let file = all.first().map(|w| state_dir(w).join("mismatches.json"));
@@ -1750,7 +1800,14 @@ pub(crate) fn states(all: &[Worker]) -> Vec<(State, bool)> {
                             let p = probe("herdr", ["pane", "list"]);
                             listed_panes(p.as_deref().map_err(|e| e.as_str()))
                         });
-                        pane_listed(p.as_deref(), &w.handle, kind, w.terminal.as_deref())
+                        let status =
+                            pane_listed(p.as_deref(), &w.handle, kind, w.terminal.as_deref());
+                        let mut question = None;
+                        let status = pane_activity(w, status, &mut question);
+                        if let Some(q) = question {
+                            questions.insert(w.name.clone(), q);
+                        }
+                        status
                     }
                     (Backend::Bg, Kind::Claude) => bg_in(claude_list(&mut claude), &w.handle),
                     (Backend::Bg, _) => agent(w),
@@ -2019,6 +2076,7 @@ pub struct Watch {
     /// and starts, progress and short idles ask nothing of it.
     stall_ms: Option<u64>,
     last: std::collections::HashMap<String, State>,
+    questions: HashMap<String, (String, u64)>,
     idle: std::collections::HashMap<String, u32>,
     /// Quiet: since when each worker has sat idle with no job of its own, in ms.
     idle_since: std::collections::HashMap<String, u64>,
@@ -2053,7 +2111,8 @@ impl Watch {
     /// comes with whether a `reeve heavy` job or background task of its own runs or waits. A
     /// worker seen for the first time is reported only if it needs someone, so a restart doesn't
     /// replay old news. A done worker that automatic closing will close is held back until it
-    /// is, so its line can say so. An idle worker with a reason in `why` (see [`idle_why`]) is news at once.
+    /// is, so its line can say so. For blocked workers `why` identifies a pending Codex question.
+    /// An idle worker with a reason in `why` (see [`idle_why`]) is news at once.
     pub fn step_at(
         &mut self,
         now: u64,
@@ -2095,6 +2154,21 @@ impl Watch {
                 }
             }
             let before = self.last.insert(w.name.clone(), s);
+            if s == State::Blocked
+                && let Some(q) = why
+            {
+                let interval = self.stall_ms.unwrap_or(STALL.as_millis() as u64);
+                if self
+                    .questions
+                    .get(&w.name)
+                    .is_none_or(|(last, at)| last != q || now.saturating_sub(*at) >= interval)
+                {
+                    self.questions.insert(w.name.clone(), (q.clone(), now));
+                    lines.push(format!("{} blocked: Codex question pending. Open the queue with `herdr pane send-keys {} shift+left` if collapsed, then type the option number and press Enter", w.name, w.handle));
+                }
+                continue;
+            }
+            self.questions.remove(&w.name);
             let progress = matches!(s, State::Starting | State::Running);
             let news = match before {
                 _ if progress && self.stall_ms.is_some() => false,
@@ -2219,7 +2293,7 @@ pub fn watch(r: &Registry, names: &[String], stall: Option<Duration>) -> io::Res
         let polled: Vec<_> = all
             .iter()
             .cloned()
-            .zip(states(&all))
+            .zip(states_with_questions(&all, &mut why))
             .map(|(x, (s, _))| {
                 let tab = (s == State::Idle && !w.reported_idle(&x.name))
                     .then(|| tab_end(&x))
@@ -3737,6 +3811,35 @@ mod tests {
         assert!(done[0].starts_with("a done: report at "), "{done:?}");
         let gone = at(&mut quiet(), 0, &[(&a, State::Gone, false)]);
         assert!(gone.is_empty(), "no old news: {gone:?}");
+    }
+
+    #[test]
+    fn codex_questions_repeat_on_change_and_at_the_stall_interval() {
+        let r = Registry::at(temp("questions"));
+        let mut a = worker(&r, "a", "w1:p1");
+        a.agent = Kind::Codex;
+        let ws = [(a, State::Blocked, true)];
+        for (mut watch, stall) in [
+            (Watch::default(), STALL),
+            (
+                Watch::default().quiet(Duration::from_secs(3)),
+                Duration::from_secs(3),
+            ),
+        ] {
+            let mut poll = |now, count| {
+                let q = codex_question(&format!("? {count} questions\n  ⇧← to answer")).unwrap();
+                watch.step_at(now, &ws, &HashMap::new(), &HashMap::from([("a".into(), q)]))
+            };
+            let first = poll(0, 1);
+            assert!(first[0].contains("herdr pane send-keys w1:p1 shift+left"));
+            assert!(first[0].contains("option number"));
+            assert_eq!(poll(1, 2).len(), 1);
+            let ms = stall.as_millis() as u64;
+            assert!(poll(ms, 2).is_empty());
+            assert_eq!(poll(ms + 1, 2).len(), 1);
+            assert!(poll(ms + 2, 2).is_empty());
+            assert_eq!(poll(2 * ms + 1, 2).len(), 1);
+        }
     }
 
     #[test]

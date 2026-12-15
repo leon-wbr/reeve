@@ -789,6 +789,38 @@ fn a_codex_worker_that_exits_without_a_report_is_gone_with_how_to_resume_it() {
 }
 
 #[test]
+fn codex_question_overrides_working() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"codex","agent_status":"working"}}}"#,
+    )
+    .unwrap();
+    let o = reeve(
+        &root,
+        &project,
+        &[
+            "run", "--name", "cx", "--pane", "--agent", "codex", "--", "go",
+        ],
+    );
+    assert!(o.status.success());
+    started(&root, "cx");
+    for tab in [
+        "• Working (5m 15s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything",
+        "› 1. First\n  2. Second\n  3. Other\nenter submit ⌃] skip ⇧→ main prompt",
+    ] {
+        std::fs::write(root.join("pane-text"), tab).unwrap();
+        assert_eq!(ls_state(&root, &project, "cx"), "blocked");
+        let sent = reeve(&root, &project, &["send", "cx", "hello"]);
+        assert!(sent.status.success());
+        assert!(String::from_utf8_lossy(&sent.stderr).contains("does not answer"));
+    }
+    std::fs::write(root.join("pane-text"), "• Working").unwrap();
+    assert_eq!(ls_state(&root, &project, "cx"), "running");
+}
+
+#[test]
 fn a_codex_pane_worker_is_started_as_codex_and_followed_as_codex() {
     let (d, project, _elsewhere) = dirs();
     let root = d.path().canonicalize().unwrap();
