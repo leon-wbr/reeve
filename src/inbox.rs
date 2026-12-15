@@ -61,11 +61,20 @@ pub fn send(
     msg::write_atomic(&store.sent(), &m)?;
     let Some(r) = remote else {
         msg::write_atomic(&store.inbox(), &m)?;
-        if local.as_ref().is_some_and(|w| crate::workers::wake(w, &id)) {
+        let mut question = None;
+        if local
+            .as_ref()
+            .is_some_and(|w| crate::workers::wake_with(w, &id, &mut question))
+        {
             println!("queued {id} for {to}, and typed a prompt into its idle pane to show it");
         } else {
             println!(
                 "queued {id} for {to}; it sees it through its inbox Monitor, at its next prompt or tool call, or once it waits at its prompt"
+            );
+        }
+        if question.is_some() {
+            eprintln!(
+                "warning: {to} has a pending Codex question. This message does not answer it."
             );
         }
         return Ok(0);
