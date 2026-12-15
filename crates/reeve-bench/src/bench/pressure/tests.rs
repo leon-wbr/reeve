@@ -224,7 +224,8 @@ fn a_fake_run_starts_the_workers_measures_the_jobs_and_is_scored() {
     write_exe(&bin.join("reeve"), FAKE_REEVE).unwrap();
     link_node(&bin);
     let log = t.path().join("claude-args.log");
-    let arm = r#"{ "settingSources": "project,local", "setup": "arms/reeve", "workers": 2, "jobs": 2, "jobMb": 20, "jobSeconds": 1, "budgetMb": 100, "env": { "REEVE_HEAVY_SLOTS": "3" } }"#;
+    // Keep jobs alive across ps, top and lsof, and allow for both Node runtimes.
+    let arm = r#"{ "settingSources": "project,local", "setup": "arms/reeve", "workers": 2, "jobs": 2, "jobMb": 20, "jobSeconds": 8, "budgetMb": 512, "env": { "REEVE_HEAVY_SLOTS": "3" } }"#;
     let o = Opts {
         arm: "fake".into(),
         n: "1".into(),
