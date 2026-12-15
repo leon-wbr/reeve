@@ -2311,14 +2311,15 @@ mod tests {
     }
 
     #[test]
-    fn a_lock_is_exclusive_per_key_and_free_once_dropped_or_its_owner_is_gone() {
+    fn a_lock_is_exclusive_per_key_and_free_once_released() {
         let (_d, q) = queue();
         let me = entry(1, "a", 1);
         let held = q.try_lock("db", &me).unwrap().ok().unwrap();
         let other = q.try_lock("db", &entry(2, "b", 2)).unwrap();
         assert_eq!(other.err().unwrap().map(|h| h.pid), Some(1));
         assert!(q.try_lock("other", &me).unwrap().is_ok());
-        drop(held);
+        // As in crash(), a concurrent fork can keep the descriptor alive until exec.
+        held.file.unlock().unwrap();
         assert!(q.try_lock("db", &entry(2, "b", 2)).unwrap().is_ok());
     }
 
