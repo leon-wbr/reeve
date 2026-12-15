@@ -449,6 +449,8 @@ struct AllowanceArgs {
 
 #[derive(Subcommand)]
 enum AllowanceCmd {
+    /// Remove all planned spends for NAME without changing the balance
+    Clear { name: String },
     /// Record a balance read off a dashboard for NAME, in dollars. It is compared with the
     /// estimate it replaces, and the drift is kept for `reeve allowance`
     Anchor {
@@ -1069,6 +1071,11 @@ pub fn main() -> ExitCode {
         Top::Allowance(AllowanceArgs {
             cmd: Some(AllowanceCmd::Plan { name, what, usd }),
         }) => allowance::plan_cmd(&name, &what, usd, msg::now_secs())
+            .map(|line| println!("{line}"))
+            .map(|_| 0),
+        Top::Allowance(AllowanceArgs {
+            cmd: Some(AllowanceCmd::Clear { name }),
+        }) => allowance::clear_cmd(&name)
             .map(|line| println!("{line}"))
             .map(|_| 0),
         Top::Allowance(AllowanceArgs { cmd: None }) => allowance::list_cmd(msg::now_secs())

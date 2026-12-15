@@ -240,6 +240,14 @@ fn anchor_plan_and_list_record_drift_and_planned_spends() {
     assert!(text.contains("-$17.50"), "{text}");
     assert!(text.contains("cost report: no admin key"), "{text}");
 
+    let clear = reeve(t.path(), &["allowance", "clear", "anthropic-api"], &[]);
+    assert!(clear.status.success(), "{clear:?}");
+    let after = out(&reeve(t.path(), &["allowance"], &[]));
+    assert!(after.contains("planned $0"), "{after}");
+    assert!(!after.contains("fixture extra"), "{after}");
+    assert!(after.contains("~$62.00 left of $200"), "{after}");
+    assert!(after.contains("-$17.50"), "{after}");
+
     let bad = reeve(t.path(), &["allowance", "anchor", "nope", "1"], &[]);
     assert_ne!(bad.status.code(), Some(0), "{bad:?}");
     assert!(

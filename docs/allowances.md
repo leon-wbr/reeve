@@ -26,7 +26,7 @@ spend logs, planned spends and drifts. The Anthropic seed migrates to one allowa
 - Pace is what is left spread over the days to the reset.
 - `reeve allowance anchor <name> <amount>` records a balance read off a dashboard, in dollars.
   `reeve allowance plan <name> <what> <usd>` records a planned spend (quote `<what>` when it
-  has spaces). `reeve allowance` lists amounts, planned spends and drifts.
+  has spaces). `reeve allowance clear <name>` removes all planned spends for that allowance without changing its balance or drift history. `reeve allowance` lists amounts, planned spends and drifts.
 - Each new anchor is compared with the estimate it replaces. The drift (anchor minus estimate)
   is kept, and `reeve allowance` shows the last three: a steady negative drift means the local
   logs miss spend the dashboard sees.
