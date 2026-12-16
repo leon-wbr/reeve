@@ -1273,17 +1273,32 @@ pub fn idle_why(tab: &str) -> Option<String> {
     const LIMITS: [&str; 3] = ["hit your usage limit", "hit your limit", "limit reached"];
     const ERRORS: [&str; 3] = ["API Error", "stream disconnected", "stream error"];
     let lines: Vec<&str> = tab.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines.iter().rev().take(12).find_map(|l| {
+    lines.iter().enumerate().rev().take(12).find_map(|(i, l)| {
         let l = l
             .trim_start_matches(|c: char| !c.is_alphanumeric())
             .trim_end();
         let cut = |s: &str| s.chars().take(120).collect::<String>();
         if LIMITS.iter().any(|k| l.contains(k)) {
-            Some(cut(&format!("usage limit: {l}")))
+            Some(match reset_in(&lines[i..]) {
+                Some(when) => format!("usage limit ({when}): {}", cut(l)),
+                None => format!("usage limit: {}", cut(l)),
+            })
         } else {
             ERRORS.iter().find_map(|k| l.find(k)).map(|i| cut(&l[i..]))
         }
     })
+}
+
+/// When a usage limit message, which starts on the first of `lines`, says the limit lifts:
+/// Codex's "try again at 6:52 PM", which its tab may wrap, or Claude's "resets 3pm".
+fn reset_in(lines: &[&str]) -> Option<String> {
+    let text = lines[..lines.len().min(4)].join(" ");
+    let lower = text.to_ascii_lowercase();
+    if let Some(i) = lower.find("try again at").or(lower.find("try again in")) {
+        let (when, _) = text[i..].split_once('.')?;
+        return Some(format!("t{}", &when[1..]));
+    }
+    Some(lines[0][lines[0].find("resets ")?..].trim_end().to_string())
 }
 
 /// Whether Claude's footer, at the end of its tab, counts a background shell, or a monitor
@@ -2139,7 +2154,8 @@ impl Watch {
             }
             let mut stalled = None;
             if let Some(stall) = self.stall_ms {
-                if s == State::Idle && *busy {
+                let limited = why.is_some_and(|y| y.starts_with("usage limit"));
+                if s == State::Idle && *busy && !limited {
                     // Waiting on its own job is working, as far as its follower is concerned.
                     s = State::Running;
                 }
@@ -2220,6 +2236,19 @@ fn idle_for(w: &Worker, min: u64) -> String {
 
 fn stopped_on(w: &Worker, why: &str) -> String {
     let name = &w.name;
+    if why.starts_with("usage limit") {
+        let other = if w.agent == Kind::Claude {
+            "codex"
+        } else {
+            "claude"
+        };
+        return format!(
+            "{name} idle on {why}: read {}; wait until the limit resets and nudge it then with \
+             `reeve send {name} \"TEXT\"`, or restart it on another agent with a resume brief: \
+             `reeve run --agent {other} --name NEW -- \"BRIEF\"`",
+            look_where(w)
+        );
+    }
     format!(
         "{name} idle on {why}: read {}; once that clears, nudge it with `reeve send {name} \"TEXT\"`, \
          restart it, or ask the user",
@@ -2295,9 +2324,9 @@ pub fn watch(r: &Registry, names: &[String], stall: Option<Duration>) -> io::Res
             .cloned()
             .zip(states_with_questions(&all, &mut why))
             .map(|(x, (s, _))| {
-                let tab = (s == State::Idle && !w.reported_idle(&x.name))
-                    .then(|| tab_end(&x))
-                    .flatten();
+                // A job of its own doesn't hide a usage limit, so it is read for on every poll.
+                let read = !w.reported_idle(&x.name) || busy.contains(&x.name);
+                let tab = (s == State::Idle && read).then(|| tab_end(&x)).flatten();
                 if let Some(y) = tab.as_deref().and_then(idle_why) {
                     why.insert(x.name.clone(), y);
                 }
@@ -4659,11 +4688,26 @@ mod tests {
         );
         assert_eq!(
             idle_why(&tab("■ You've hit your usage limit. Try again in 3 hours.")).as_deref(),
-            Some("usage limit: You've hit your usage limit. Try again in 3 hours.")
+            Some(
+                "usage limit (try again in 3 hours): You've hit your usage limit. Try again in 3 hours."
+            )
         );
         assert_eq!(
             idle_why(&tab("5-hour limit reached ∙ resets 3pm")).as_deref(),
-            Some("usage limit: 5-hour limit reached ∙ resets 3pm")
+            Some("usage limit (resets 3pm): 5-hour limit reached ∙ resets 3pm")
+        );
+        assert_eq!(
+            idle_why(&tab("You've hit your limit")).as_deref(),
+            Some("usage limit: You've hit your limit")
+        );
+        let wrapped = idle_why(&tab(
+            "■ You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to\n\
+             purchase more credits or try again at Dec 18th, 2026 6:52\nPM.",
+        ))
+        .unwrap();
+        assert!(
+            wrapped.starts_with("usage limit (try again at Dec 18th, 2026 6:52 PM): You’ve hit"),
+            "{wrapped}"
         );
         assert_eq!(
             idle_why(&tab(

@@ -116,6 +116,8 @@ fn command(dir: &Path, from: &Path, args: &[&str], env: &[(&str, &str)]) -> Comm
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("REEVE_HOME", dir.join("reeve-home"))
         .env("REEVE_EVENTS", dir.join("events.jsonl"))
+        .env("REEVE_HEAVY_DIR", dir.join("heavy"))
+        .env_remove("REEVE_HEAVY")
         .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
         .env("CODEX_HOME", dir.join("codex-home"))
         // No detached `reeve autoclose` outlives a test; a test turns it on with its own env.
@@ -435,6 +437,74 @@ fn a_named_watch_reports_final_states_once_and_exits() {
     let o = reeve(&root, &project, &["watch", "a", "nope"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("no worker nope"));
+}
+
+#[test]
+fn watch_reports_a_usage_limit_at_once_while_the_workers_heavy_job_runs() {
+    use std::io::BufRead;
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    registry(&root, &["cx"]);
+    let file = root.join("state/reeve/workers.json");
+    let mut all: Value = serde_json::from_str(&read(file.clone())).unwrap();
+    all[0]["agent"] = "codex".into();
+    std::fs::write(&file, all.to_string()).unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"codex","agent_status":"done"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pane-text"),
+        "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit\n\
+         https://chatgpt.com/settings/usage to purchase more credits or try again at 6:52\n\
+         PM.\n\n› Ask Codex to do anything\n",
+    )
+    .unwrap();
+    let job = |script: &str| {
+        let env = [("REEVE_WORKER", "cx"), ("HERDR_PANE_ID", "p-cx")];
+        command(&root, &project, &["heavy", "--", "sh", "-c", script], &env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut heavy = job("touch up; while [ -f up ]; do sleep 0.1; done");
+    wait_for(&project.join("up"));
+    let mut watch = command(&root, &project, &["watch", "cx"], &[])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = std::io::BufReader::new(watch.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let first = rx.recv_timeout(std::time::Duration::from_secs(30));
+    let polls = || read(root.join("herdr.log")).matches("pane list").count();
+    let seen = polls();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while first.is_ok() && polls() < seen + 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let more: Vec<String> = rx.try_iter().collect();
+    watch.kill().unwrap();
+    watch.wait().unwrap();
+    std::fs::remove_file(project.join("up")).unwrap();
+    heavy.wait().unwrap();
+    let line = first.expect("no watch line while the worker's heavy job ran");
+    assert!(
+        line.starts_with("cx idle on usage limit (try again at 6:52 PM): "),
+        "{line}"
+    );
+    assert!(line.contains("`reeve send cx \"TEXT\"`"), "{line}");
+    assert!(line.contains("`reeve run --agent claude"), "{line}");
+    assert!(more.is_empty(), "said again: {more:?}");
 }
 
 #[test]
