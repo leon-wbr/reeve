@@ -395,7 +395,7 @@ struct InboxArgs {
     #[arg(long, value_name = "X")]
     from: Option<String>,
     /// Only messages to this worker; with --follow, the worker to follow [default: the named
-    /// worker this session is]
+    /// worker this session is, and its session's own address; an error if neither is known]
     #[arg(long, value_name = "NAME")]
     to: Option<String>,
     /// Keep going: print a line per new message for this worker and mark it delivered, for
@@ -876,11 +876,13 @@ pub fn main() -> ExitCode {
                 if kind != workers::Kind::Codex {
                     cmd = Command::new("sh");
                     cmd.arg("-c")
-                        .arg(format!("{}; exec \"$0\" \"$@\"", run::launch_line(kind, &[], &args)))
+                        .arg(format!(
+                            "{}; exec \"$0\" \"$@\"",
+                            run::launch_line(kind, &[], &args)
+                        ))
                         .arg(kind.bin());
                 }
-                cmd.args(&args)
-                    .status().map(|s| s.code().unwrap_or(1))
+                cmd.args(&args).status().map(|s| s.code().unwrap_or(1))
             }),
         },
         Top::Run {
@@ -899,7 +901,13 @@ pub fn main() -> ExitCode {
                 .and_then(|r| {
                     tidy_predecessors(&r);
                     push::quietly();
-                    let me = workers::caller(&r, &workers::Caller::from_env());
+                    let c = workers::Caller::from_env();
+                    let me = workers::caller(&r, &c);
+                    if let Some((w, s)) = me.as_ref().zip(c.session())
+                        && w.session.as_deref() != Some(s)
+                    {
+                        let _ = r.set(&w.name, w.started, |w| w.session = Some(s.into()));
+                    }
                     let hint = me.as_ref().map(|w| inbox::start_hint(&w.name, w.agent));
                     // The user's own sessions, and successors they hand off to, start with
                     // what waits on the user; other workers have their own task.
@@ -1044,9 +1052,7 @@ pub fn main() -> ExitCode {
         ),
         Top::Autoclose { name } => {
             ev.worker = Some(name.clone());
-            workers()
-                .map(|r| autoclose::follow(&r, &name))
-                .map(|_| 0)
+            workers().map(|r| autoclose::follow(&r, &name)).map(|_| 0)
         }
         Top::Hook(Hook::Context | Hook::Background)
         | Top::Usage(UsageArgs {
@@ -1063,8 +1069,7 @@ pub fn main() -> ExitCode {
             ..
         }) => usage::main(agent, json, &max, window),
         Top::Allowance(AllowanceArgs {
-            cmd:
-                Some(AllowanceCmd::Anchor { name, amount }),
+            cmd: Some(AllowanceCmd::Anchor { name, amount }),
         }) => allowance::anchor_cmd(&name, amount, msg::now_secs())
             .map(|line| println!("{line}"))
             .map(|_| 0),
@@ -1185,18 +1190,20 @@ pub fn main() -> ExitCode {
             to,
             rounds,
             ..
-        }) => to
-            .map(|t| Ok(vec![t]))
-            .unwrap_or_else(|| {
-                Some(push::addresses(&workers()?, &workers::Caller::from_env()))
-                    .filter(|a| !a.is_empty())
-                    .ok_or_else(|| {
-                        io::Error::other(
-                            "this session is no named worker reeve knows and has no session id; pass --to NAME",
-                        )
-                    })
+        }) => {
+            let c = workers::Caller::from_env();
+            let me = || workers::caller(&workers().ok()?, &c).map(|w| w.name);
+            inbox::follow_targets(
+                to.clone(),
+                to.is_none().then(me).flatten(),
+                push::session_of(&c),
+            )
+            .map_err(io::Error::other)
+            .and_then(|(names, line)| {
+                println!("{line}");
+                inbox::follow(&names, rounds)
             })
-            .and_then(|names| inbox::follow(&names, rounds)),
+        }
         Top::Inbox(InboxArgs {
             from,
             to,

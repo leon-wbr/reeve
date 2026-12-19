@@ -301,6 +301,7 @@ mod tests {
             terminal: None,
             predecessor: None,
             dismissed: false,
+            session: None,
             extra: Default::default(),
         }
     }
