@@ -25,6 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Set in the command's environment; a nested `reeve heavy` sees it and runs straight away.
 pub const ENV: &str = "REEVE_HEAVY";
 const POLL: Duration = Duration::from_millis(250);
+/// How often a waiter reads the queue when nothing in it changed, for what no file shows: freed
+/// memory, a crashed owner, a run that overran.
+const RECHECK: Duration = Duration::from_secs(2);
 /// How much nicer a `--priority low` command runs than the others.
 const LOW_NICE: libc::c_int = 10;
 /// How long a command may take to stop after a forwarded signal before it is killed.
@@ -319,6 +322,13 @@ impl Queue {
     pub fn enqueue(&self, e: &Entry) -> io::Result<Held> {
         let name = format!("{:013}-{:010}.json", e.since, e.pid);
         put(&self.queue_dir().join(name), e)
+    }
+
+    /// When the line, the runs and the live slot count last changed. Reading them all takes a
+    /// lock and a file per run, so a waiter does that again only once this moved, or now and then.
+    fn stamp(&self) -> [Option<SystemTime>; 3] {
+        [self.queue_dir(), self.slots_dir(), slots::path(&self.root)]
+            .map(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
     }
 
     /// Waiters in line: by priority, aged by how long each has waited, then first come, first
@@ -660,10 +670,13 @@ fn scan(dir: &Path) -> Vec<(Entry, bool)> {
         .into_iter()
         .filter_map(|p| {
             loop {
-                let f = File::open(&p).ok()?;
+                let mut f = File::open(&p).ok()?;
                 // Shared, so that two readers never take each other for the owner.
                 let owned = matches!(f.try_lock_shared(), Err(TryLockError::WouldBlock));
-                let e = serde_json::from_reader::<_, Entry>(&f)
+                // Read whole first: `from_reader` on a file makes a system call per byte.
+                let mut text = Vec::new();
+                let _ = f.read_to_end(&mut text);
+                let e = serde_json::from_slice::<Entry>(&text)
                     .ok()
                     .filter(|e| owned || e.group.is_some_and(group_alive));
                 if let Some(e) = e {
@@ -1510,6 +1523,14 @@ fn stopped() -> Option<i32> {
     Some(STOP.load(Ordering::SeqCst)).filter(|&s| s != 0)
 }
 
+/// Sleeps for `d`, or until a signal comes.
+fn nap(d: Duration) {
+    let until = Instant::now() + d;
+    while Instant::now() < until && stopped().is_none() {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Waits for the lock and a slot, then runs the command: in a terminal (`interactive`) in our
 /// own process group, else in one of its own.
 fn run(
@@ -1550,6 +1571,7 @@ fn run(
             q.drop(ticket);
             return Ok(128 + sig);
         }
+        let seen = q.stamp();
         match q.try_claim(&mut ticket, gate)? {
             Claim::Slot(slot) => {
                 ev.heavy_wait_ms = Some(queued.elapsed().as_millis() as u64);
@@ -1575,9 +1597,12 @@ fn run(
                 }
             }
         }
-        let until = Instant::now() + POLL;
-        while Instant::now() < until && stopped().is_none() {
-            std::thread::sleep(Duration::from_millis(20));
+        let checked = Instant::now();
+        while checked.elapsed() < RECHECK {
+            nap(POLL);
+            if stopped().is_some() || q.stamp() != seen {
+                break;
+            }
         }
     };
     if let Some(sig) = stopped() {
@@ -1692,10 +1717,7 @@ fn take_lock(q: &Queue, key: &str, me: &Entry, interactive: bool) -> io::Result<
                 }
             }
         }
-        let until = Instant::now() + POLL;
-        while Instant::now() < until && stopped().is_none() {
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        nap(POLL);
     }
 }
 
@@ -2018,6 +2040,26 @@ mod tests {
             })
         );
         slot(q.try_claim(&mut t, &gate(2)).unwrap());
+    }
+
+    #[test]
+    fn the_stamp_moves_when_a_run_starts_or_ends_a_waiter_joins_or_the_count_is_set() {
+        let (_d, q) = queue();
+        let mut last = q.stamp();
+        let mut moved = |what: &str| {
+            let now = q.stamp();
+            assert_ne!(last, now, "{what}");
+            last = now;
+        };
+        let mut t = q.enqueue(&entry(1, "a", 1)).unwrap();
+        moved("a waiter joined");
+        let run = slot(q.try_claim(&mut t, &gate(1)).unwrap());
+        moved("a run started");
+        q.drop(run);
+        moved("a run ended");
+        set_slots(&q, Some("3"), 1, 1, 1).unwrap();
+        moved("the live count was set");
+        assert_eq!(q.stamp(), q.stamp());
     }
 
     #[test]
