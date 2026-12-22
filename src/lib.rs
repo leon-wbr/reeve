@@ -395,7 +395,8 @@ struct InboxArgs {
     #[arg(long, value_name = "X")]
     from: Option<String>,
     /// Only messages to this worker; with --follow, the worker to follow [default: the named
-    /// worker this session is, and its session's own address; an error if neither is known]
+    /// worker this session is]. A session that follows its own name also gets what is sent to
+    /// its session's address
     #[arg(long, value_name = "NAME")]
     to: Option<String>,
     /// Keep going: print a line per new message for this worker and mark it delivered, for
@@ -902,12 +903,15 @@ pub fn main() -> ExitCode {
                     tidy_predecessors(&r);
                     push::quietly();
                     let c = workers::Caller::from_env();
+                    let source = context::start_source();
                     let me = workers::caller(&r, &c);
-                    if let Some((w, s)) = me.as_ref().zip(c.session())
-                        && w.session.as_deref() != Some(s)
-                    {
-                        let _ = r.set(&w.name, w.started, |w| w.session = Some(s.into()));
+                    if let Some(w) = &me {
+                        let _ = workers::record_session(&r, w, &c, &source);
                     }
+                    let me = me.or_else(|| {
+                        let all = r.all().ok().filter(|_| source == "resume")?;
+                        workers::restored_worker(&all, &c).cloned()
+                    });
                     let hint = me.as_ref().map(|w| inbox::start_hint(&w.name, w.agent));
                     // The user's own sessions, and successors they hand off to, start with
                     // what waits on the user; other workers have their own task.
@@ -1192,17 +1196,18 @@ pub fn main() -> ExitCode {
             ..
         }) => {
             let c = workers::Caller::from_env();
-            let me = || workers::caller(&workers().ok()?, &c).map(|w| w.name);
-            inbox::follow_targets(
-                to.clone(),
-                to.is_none().then(me).flatten(),
-                push::session_of(&c),
-            )
-            .map_err(io::Error::other)
-            .and_then(|(names, line)| {
-                println!("{line}");
-                inbox::follow(&names, rounds)
-            })
+            let me = workers()
+                .ok()
+                .and_then(|r| workers::caller(&r, &c))
+                .map(|w| w.name);
+            inbox::follow_targets(to, me, push::session_of(&c))
+                .map_err(io::Error::other)
+                .and_then(|(names, warning)| {
+                    if let Some(line) = warning {
+                        println!("{line}");
+                    }
+                    inbox::follow(&names, rounds)
+                })
         }
         Top::Inbox(InboxArgs {
             from,

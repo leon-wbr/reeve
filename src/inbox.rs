@@ -282,38 +282,32 @@ pub fn start_hint(name: &str, kind: crate::workers::Kind) -> String {
     }
 }
 
-/// The addresses `reeve inbox --follow` reads and the line it starts with: `to` alone when
-/// given, else the named worker this session is and its session's own address. With neither,
-/// it would read nobody's inbox, so it is an error.
+/// The addresses `reeve inbox --follow` reads: worker `to`, or else `worker`, the one this
+/// session is, and the session's own address unless it follows another worker. Every line a
+/// follow prints wakes its session, so it starts with one only when the session is no worker.
+/// With no address, it would read nobody's inbox, so that is an error.
 pub fn follow_targets(
     to: Option<String>,
     worker: Option<String>,
     session: Option<String>,
-) -> Result<(Vec<String>, String), String> {
-    let (names, unnamed) = match to {
-        Some(to) => (vec![to], false),
-        None => (
-            worker.iter().chain(&session).cloned().collect(),
-            worker.is_none(),
-        ),
+) -> Result<(Vec<String>, Option<String>), String> {
+    let own = to.is_none() || to == worker;
+    let name = to.or(worker);
+    let unnamed = name.is_none();
+    let names: Vec<String> = name.into_iter().chain(session.filter(|_| own)).collect();
+    let Some(first) = names.first() else {
+        return Err(
+            "this session is no named worker reeve knows and has no session id; pass --to NAME"
+                .into(),
+        );
     };
-    let line = match names.as_slice() {
-        [] => {
-            return Err(
-                "this session is no named worker reeve knows and has no session id; pass --to NAME"
-                    .into(),
-            );
-        }
-        [one] => format!("reeve: following inbox of {one}"),
-        [one, rest @ ..] => format!("reeve: following inbox of {one} (and {})", rest.join(", ")),
-    };
-    let line = match unnamed {
-        true => format!(
-            "{line}: this session is no named worker reeve knows; if it is one, pass --to NAME"
-        ),
-        false => line,
-    };
-    Ok((names, line))
+    let warning = unnamed.then(|| {
+        format!(
+            "reeve: following inbox of {first}: this session is no named worker reeve knows; \
+             if it is one, pass --to NAME"
+        )
+    });
+    Ok((names, warning))
 }
 
 /// How often `follow` checks whether anything it reads changed.
@@ -453,19 +447,23 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_says_whose_inbox_it_reads_and_refuses_to_read_nobodys() {
+    fn a_follow_reads_the_sessions_own_addresses_and_warns_only_when_it_is_no_worker() {
         let s = |v: &str| Some(v.to_string());
-        let (names, start) = follow_targets(None, s("main-1"), s("session-e0")).unwrap();
-        assert_eq!(names, ["main-1", "session-e0"]);
-        assert_eq!(start, "reeve: following inbox of main-1 (and session-e0)");
-        let (names, start) = follow_targets(s("fix-a"), s("main-1"), s("session-e0")).unwrap();
-        assert_eq!(names, ["fix-a"]);
-        assert_eq!(start, "reeve: following inbox of fix-a");
+        let me = |to| follow_targets(to, s("main-1"), s("session-e0")).unwrap();
+        let own = vec!["main-1".to_string(), "session-e0".into()];
+        assert_eq!(me(None), (own.clone(), None));
+        // What the start hint tells it to run: its name, so its reports still arrive.
+        assert_eq!(me(s("main-1")), (own, None));
+        assert_eq!(me(s("fix-a")), (vec!["fix-a".into()], None));
         // A session that is no worker still gets the reports of workers it started.
-        let (names, start) = follow_targets(None, None, s("session-e0")).unwrap();
+        let (names, warning) = follow_targets(None, None, s("session-e0")).unwrap();
         assert_eq!(names, ["session-e0"]);
-        assert!(start.contains("following inbox of session-e0"), "{start}");
-        assert!(start.contains("--to NAME"), "{start}");
+        let warning = warning.unwrap();
+        assert!(
+            warning.contains("following inbox of session-e0"),
+            "{warning}"
+        );
+        assert!(warning.contains("--to NAME"), "{warning}");
         let err = follow_targets(None, None, None).unwrap_err();
         assert!(err.contains("--to NAME"), "{err}");
     }

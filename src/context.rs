@@ -357,6 +357,29 @@ pub fn allow_rule(cmd: &str) -> Option<String> {
     (words.len() >= 2).then(|| format!("Bash({}:*)", words.join(" ")))
 }
 
+/// How the session of a session-start hook started (`startup`, `resume`, `clear`, `compact`), from
+/// the payload on stdin; empty when there is none. `reeve ls --brief` is also run by hand, where
+/// stdin may stay open, so it waits only briefly.
+pub fn start_source() -> String {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        return String::new();
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let payload: Option<Value> = serde_json::Deserializer::from_reader(std::io::stdin())
+            .into_iter()
+            .next()
+            .and_then(Result::ok);
+        let _ = tx.send(payload);
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(1))
+        .ok()
+        .flatten()
+        .and_then(|p| Some(p["source"].as_str()?.to_string()))
+        .unwrap_or_default()
+}
+
 /// The session a hook runs in, with the payload's session id when the environment has none.
 fn session(payload: &Value) -> crate::workers::Caller {
     let mut c = crate::workers::Caller::from_env();

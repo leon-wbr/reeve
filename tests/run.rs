@@ -1516,7 +1516,7 @@ fn send_refuses_an_unknown_local_name_and_queues_for_a_worker() {
     assert_eq!(msgs[0]["body"], "please rebase");
 }
 
-/// A follow's output after its first line, which must say it follows `whose` inbox.
+/// The output of a follow by a session that is no named worker, after the line that says so.
 fn followed(out: &[u8], whose: &str) -> String {
     let out = String::from_utf8_lossy(out);
     let (first, rest) = out.split_once('\n').unwrap_or((&out, ""));
@@ -1525,6 +1525,123 @@ fn followed(out: &[u8], whose: &str) -> String {
         "{out}"
     );
     rest.to_string()
+}
+
+/// What `reeve ls --brief` prints when a session's start hook runs it with this `source`.
+fn session_starts(root: &Path, from: &Path, source: &str, env: &[(&str, &str)]) -> String {
+    use std::io::Write;
+    let mut child = command(root, from, &["ls", "--brief"], env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let payload = serde_json::json!({"hook_event_name": "SessionStart", "source": source});
+    write!(child.stdin.take().unwrap(), "{payload}").unwrap();
+    String::from_utf8_lossy(&child.wait_with_output().unwrap().stdout).into_owned()
+}
+
+/// Changes worker `name`'s entry in the registry.
+fn set_worker(root: &Path, name: &str, fields: Value) {
+    let file = root.join("state/reeve/workers.json");
+    let mut all: Value = serde_json::from_str(&read(file.clone())).unwrap();
+    let w = all.as_array_mut().unwrap().iter_mut();
+    let w = w.into_iter().find(|w| w["name"] == name).unwrap();
+    for (k, v) in fields.as_object().unwrap() {
+        w[k] = v.clone();
+    }
+    std::fs::write(file, all.to_string()).unwrap();
+}
+
+#[test]
+fn a_session_in_a_dead_workers_pane_is_taken_for_it_only_when_resumed_and_never_for_good() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    registry(&root, &["a"]);
+    set_worker(&root, "a", serde_json::json!({"terminal": "term-before"}));
+    let env = [
+        ("HERDR_PANE_ID", "p-a"),
+        ("CLAUDE_CODE_SESSION_ID", "s-new"),
+    ];
+    let starts = |source: &str| session_starts(&root, &project, source, &env);
+    let is_a = |out: &str| out.contains("You are worker a");
+    let out = starts("startup");
+    assert!(!is_a(&out), "{out}");
+    let out = starts("resume");
+    assert!(is_a(&out), "{out}");
+    assert_eq!(worker_field(&root, "a", "session"), Value::Null);
+    assert_eq!(worker_field(&root, "a", "terminal"), "term-before");
+    for closed in [
+        serde_json::json!({"dismissed": true}),
+        serde_json::json!({"dismissed": false, "agent": "codex"}),
+        serde_json::json!({"agent": "claude", "session": "s-its-own"}),
+    ] {
+        set_worker(&root, "a", closed.clone());
+        let out = starts("resume");
+        assert!(!is_a(&out), "{closed}: {out}");
+    }
+}
+
+#[test]
+fn a_worker_keeps_its_session_through_a_restore_and_a_nested_session() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    registry(&root, &["a"]);
+    let starts = |source: &str, env: &[(&str, &str)]| {
+        let out = session_starts(&root, &project, source, env);
+        assert!(out.contains("You are worker a"), "{out}");
+    };
+    let named = |id| {
+        [
+            ("REEVE_WORKER", "a"),
+            ("HERDR_PANE_ID", "p-a"),
+            ("CLAUDE_CODE_SESSION_ID", id),
+        ]
+    };
+    starts("startup", &named("s-a"));
+    // `claude -p` in the worker's shell.
+    starts("startup", &named("s-nested"));
+    assert_eq!(worker_field(&root, "a", "session"), "s-a");
+    // Herdr restored it: another pane and terminal, and no name in its environment.
+    starts(
+        "resume",
+        &[("HERDR_PANE_ID", "p-9"), ("CLAUDE_CODE_SESSION_ID", "s-a")],
+    );
+    assert_eq!(worker_field(&root, "a", "handle"), "p-9");
+    assert_eq!(worker_field(&root, "a", "terminal"), "term-p-9");
+    let mut cleared = named("s-cleared");
+    cleared[1].1 = "p-9";
+    starts("clear", &cleared);
+    assert_eq!(worker_field(&root, "a", "session"), "s-cleared");
+}
+
+#[test]
+fn a_worker_following_its_own_name_gets_what_was_sent_to_its_session() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let boss = [("HERDR_PANE_ID", "p-a"), ("CLAUDE_CODE_SESSION_ID", "s-a")];
+    let o = reeve_with(
+        &root,
+        &project,
+        &["run", "--name", "kid", "--", "do it"],
+        &boss,
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    started(&root, "kid");
+    // The session was recognised as worker a only after it started kid.
+    let file = root.join("state/reeve/workers.json");
+    let mut all: Vec<Value> = serde_json::from_str(&read(file.clone())).unwrap();
+    registry(&root, &["a"]);
+    all.extend(serde_json::from_str::<Vec<Value>>(&read(file.clone())).unwrap());
+    std::fs::write(&file, Value::from(all).to_string()).unwrap();
+    settled_report(&root, "kid", "done\nGreen.", 5);
+    let o = reeve_with(
+        &root,
+        &project,
+        &["inbox", "--follow", "--to", "a", "--rounds", "2"],
+        &boss,
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("from kid: done: Green."), "{out}");
 }
 
 #[test]
@@ -1546,7 +1663,7 @@ fn follow_prints_each_message_for_the_calling_worker_once() {
             &[("HERDR_PANE_ID", "p-a")],
         );
         assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-        followed(&o.stdout, "a")
+        String::from_utf8_lossy(&o.stdout).into_owned()
     };
     let out = follow();
     assert_eq!(out.lines().count(), 1, "{out}");
@@ -1615,7 +1732,7 @@ fn a_busy_worker_sees_its_messages_at_its_next_tool_call_once() {
         &["inbox", "--follow", "--rounds", "1"],
         &[("HERDR_PANE_ID", "p-a")],
     );
-    assert_eq!(followed(&o.stdout, "a"), "");
+    assert_eq!(String::from_utf8_lossy(&o.stdout), "");
     // Another worker's hook doesn't see it.
     reeve(&root, &project, &["send", "a", "again"]);
     assert_eq!(
