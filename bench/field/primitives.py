@@ -1,19 +1,21 @@
 """Which reeve subcommands and flags agents call, from the event log and Claude Code transcripts
 (read-only, local; prints counts only, never arguments or prompt text).
 
-Usage: python3 -I primitives.py SINCE(YYYY-MM-DD) OUT.json
+Usage: python3 -I primitives.py SINCE(YYYY-MM-DD) OUT.json [UNTIL(YYYY-MM-DDTHH:MM, local)]
 """
 import glob, json, os, re, shlex, sys
 from collections import Counter, defaultdict
 from datetime import datetime
 
-SINCE = datetime.strptime(sys.argv[1], '%Y-%m-%d').timestamp()
-OUT = sys.argv[2]
+SINCE, UNTIL = 0, float('inf')
 STATE = os.path.expanduser('~/.local/state/reeve')
 SKIP = ('reeve-trials', 'reeve-vanilla-trial', '-bench-')
 GROUPS = {'heavy': {'ls', 'follow', 'stop', 'slots', '__run'}, 'inbox': {'show', 'done'},
           'usage': {'record'}, 'remote': None, 'sandbox': None, 'setup': None, 'hook': None}
 WRAPPERS = {'timeout', 'nohup', 'exec', 'time', 'command', 'env', 'gtimeout'}
+# Words a command can follow, as in `until ! reeve heavy ls | grep x; do sleep 5; done`.
+KEYWORDS = {'if', 'elif', 'then', 'else', 'while', 'until', 'do', '!', '{'}
+FLAG = re.compile(r'--?[a-zA-Z][\w-]*')
 HEREDOC = re.compile(r"<<-?\s*['\"]?(\w+)['\"]?[^\n]*\n.*?\n\s*\1\b", re.S)
 REDIRECT = re.compile(r"\s\d?>>?\s?(&\d|[^\s;&|()]+)")
 USAGE = re.compile(r"error: (unexpected argument|unrecognized subcommand|the following required|invalid value|"
@@ -35,7 +37,7 @@ def events():
                     e = json.loads(line)
                 except ValueError:
                     continue
-                if e.get('ts', 0) / 1000 < SINCE:
+                if not SINCE <= e.get('ts', 0) / 1000 < UNTIL:
                     continue
                 cmd = e.get('command', '?')
                 if cmd == 'ls' and e.get('label') == 'brief':
@@ -67,7 +69,7 @@ def invocations(cmd):
             cur, at_cmd = None, True
         elif cur is not None:
             cur.append(t)
-        elif at_cmd and (re.match(r'^\w+=', t) or t in WRAPPERS or re.match(r'^\d+[smh]?$', t)):
+        elif at_cmd and (re.match(r'^\w+=', t) or t in WRAPPERS | KEYWORDS or re.match(r'^\d+[smh]?$', t)):
             pass
         elif at_cmd and os.path.basename(t) == 'reeve':
             cur = []
@@ -77,10 +79,16 @@ def invocations(cmd):
     return [parse(a) for a in calls]
 
 
+def flag(arg):
+    """The flag's name, or None: a quoted text such as `- a point` also starts with a dash."""
+    name = arg.split('=')[0]
+    return name if FLAG.fullmatch(name) else None
+
+
 def parse(args):
     own = args[:args.index('--')] if '--' in args else args
     rest = args[len(own) + 1:]
-    flags = [a.split('=')[0] for a in own if a.startswith('-') and a != '-']
+    flags = [f for a in own if (f := flag(a))]
     words = [a for a in own if not a.startswith('-')]
     if not words:
         sub = {'--skill': 'skill', '--help': 'help', '-h': 'help', '--version': 'version', '-V': 'version'}.get(
@@ -91,7 +99,7 @@ def parse(args):
         nxt = own[own.index(sub) + 1]
         if not nxt.startswith('-') and (GROUPS[sub] is None or nxt in GROUPS[sub]):
             sub += ' ' + nxt
-    agent = [a.split('=')[0] for a in rest[:-1] if a.startswith('-')] if sub in ('run', 'handoff') else []
+    agent = [f for a in rest[:-1] if (f := flag(a))] if sub in ('run', 'handoff') else []
     return sub, flags, agent, True
 
 
@@ -132,7 +140,7 @@ def transcripts():
                 except ValueError:
                     continue
                 try:
-                    if datetime.fromisoformat(m.get('timestamp', '').replace('Z', '+00:00')).timestamp() < SINCE:
+                    if not SINCE <= datetime.fromisoformat(m.get('timestamp', '').replace('Z', '+00:00')).timestamp() < UNTIL:
                         continue
                 except ValueError:
                     continue
@@ -203,7 +211,10 @@ def briefs():
     return dict(briefs=n, briefs_naming=dict(named), reports=dict(done))
 
 
-result = dict(since=sys.argv[1], until=datetime.now().isoformat(timespec='minutes'),
-              events=events(), transcripts=transcripts(), files=briefs())
-json.dump(result, open(OUT, 'w'), indent=1, sort_keys=True)
-print(json.dumps(result['transcripts']['totals']), json.dumps(result['files']))
+if __name__ == '__main__':
+    SINCE = datetime.strptime(sys.argv[1], '%Y-%m-%d').timestamp()
+    UNTIL = datetime.fromisoformat(sys.argv[3]).timestamp() if len(sys.argv) > 3 else UNTIL
+    result = dict(since=sys.argv[1], until=(sys.argv[3:] or [datetime.now().isoformat(timespec='minutes')])[0],
+                  events=events(), transcripts=transcripts(), files=briefs())
+    json.dump(result, open(sys.argv[2], 'w'), indent=1, sort_keys=True)
+    print(json.dumps(result['transcripts']['totals']), json.dumps(result['files']))

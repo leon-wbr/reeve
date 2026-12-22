@@ -5,7 +5,7 @@ The question: is part of reeve's complexity in things we think help agents, and 
 ## Method
 
 - **Window:** 3 Dec 2026 00:00 to 9 Dec 2026 18:59 local time, 6.8 days, one machine, reeve 0.1.0.
-- **Typed calls:** every `reeve …` in a Bash or Monitor tool call in the Claude Code transcripts of the window (818 transcripts, subagents included; 644 called reeve at least once). `bench/field/primitives.py` parses the command line, so a subcommand named inside a quoted prompt doesn't count. It prints counts only.
+- **Typed calls:** every `reeve …` in a Bash or Monitor tool call in the Claude Code transcripts of the window (818 transcripts, subagents included; 644 called reeve at least once). `bench/field/primitives.py` parses the command line, so a subcommand named inside a quoted prompt doesn't count. It prints counts only. The first version missed calls after `until`, `if`, `do`, `!` and other shell words. Counted again on 22 December for the same window, over the transcripts that still existed (530 of the 644 that called reeve), the corrected script finds 12,215 typed calls where the first finds 11,992, 1.9% more: `heavy ls` 6%, `send` 4.6%, `ls` 2.5%, `run` and `heavy stop` 1.9%, `inbox show` 1.8%, `close` 1.3%, and all others within ten calls. The tables keep the first counts, so read them as lower bounds; no rank and no "never typed" entry changes by it.
 - **Events:** the event log ([events.md](../events.md)) for the same window. One event per reeve process that ended, so a loop counts every pass, and a `watch` or `inbox --follow` that a Monitor timeout kills logs nothing. Hooks and `usage record` are not logged.
 - **Confusion:** `--help` lookups and invented names in typed calls; `usage` errors (a command line that didn't parse) and non-zero exits in events; a retry is the same subcommand typed again right after it failed.
 - **Tokens:** the input tokens `claude -p` reports for each text on Claude Fable 5.2, less those of a one-token prompt, with no tools, hooks or CLAUDE.md loaded. The sections of the manual add up to 1,975 against 1,981 for the whole.
@@ -51,7 +51,7 @@ Reeve's own background commands in the events: `start` 648, `autoclose` 528, `ti
 
 What stands out:
 
-- **Twelve commands carry the work.** `heavy`, `inbox --follow`, `send`, `heavy ls`, `watch`, `report`, `close`, `inbox show`, `run`, `ls`, `--skill` and `heavy stop` are 97% of the 13,593 typed calls.
+- **Thirteen commands carry the work.** `heavy`, `inbox --follow`, `inbox`, `send`, `heavy ls`, `watch`, `report`, `close`, `inbox show`, `run`, `ls`, `--skill` and `heavy stop` are 97% of the 13,593 typed calls.
 - **Agents read `--help` more than the manual.** 412 `--help` lookups against 259 reads of `reeve --skill`. `heavy --help` alone was read 185 times (about 900 tokens each) and `inbox --help` 114 times, a quarter of all plain `inbox` calls.
 - **`heavy ls` is polled.** 1,661 typed calls became 28,886 runs: agents wait for a job with `until ! reeve heavy ls | grep LABEL` loops, though `reeve heavy` already ends with the job and `heavy follow` exists (89 calls, 14 of them `--help`, 25 errors). Three of the four invented names are "wait for" or "look at".
 - **`wait` doesn't work for anyone.** 8 typed calls, 5 events, all 5 failed; `watch NAME` does the same job and is used 558 times.
@@ -123,21 +123,21 @@ Everything else is either reeve's own plumbing (`start`, `autoclose`, `tidy`, th
 
 ## Recommendations
 
-Ranked by what they save against what they risk. Parts with real use stay.
+Ranked by what they save against what they risk. Parts with real use stay. The status is that of 22 December.
 
-| # | Change | Saves | Risk |
-| --- | --- | --- | --- |
-| 1 | Split the manual: `reeve --skill` keeps the opening, heavy, messages, the report and handoffs; the "Named workers" section moves to `reeve --skill workers`, named in one line. Drop "Sandbox", the `NAME@REMOTE` sentence and the flags nobody passes (`--force`, `--bg`, `--worktree`, `usage --max`) | About 1,200 of 1,981 tokens for the at least 208 of 250 reading transcripts that start no worker; about 150 for the rest | Low. A session that starts its first worker reads one more text |
-| 2 | Write the manual into the skill file itself, as `setup` already rewrites the stub per version | A tool call and 125 tokens per reading session (245 in the window) | Low. A stale file after an upgrade, which `setup --check` already reports |
-| 3 | Take the sandbox out of the binary: `run --sandbox`, `sandbox build`, `ls`, `exec`, `down` and seven options | About 650 lines with tests, 89 manual tokens, seven options in `run --help` | Low to medium. No use in six weeks of events, but it is the only isolation reeve offers; it could live on as a script in `sandbox/` |
-| 4 | Drop the session-start worker list for workers with their own task; keep it for the user's sessions, as the waiting list already is | Up to 224 tokens per worker start, 564 in the window | Low |
-| 5 | Remove `heavy --slots`, `--min-free`, `--min-disk` and `--express` as flags and keep their env vars and `heavy slots` | About a quarter of the `heavy --help` text, read 185 times; about 30 lines | Low. Never passed by an agent |
-| 6 | Remove `wait`, and point the manual's "gone" line at `watch` | About 40 lines, one command | Low. 5 of 5 runs failed |
-| 7 | Remove `pr` and its sentence in the manual | 203 lines, about 40 tokens | Low to medium. 0 uses in the window, 11 since 26 Oct; it exists for a denial that may come back |
-| 8 | Say in the manual and in `heavy --help` that a backgrounded `reeve heavy` ends with its job, so nothing needs polling; let `heavy follow` take a label | Most of 27,000 `heavy ls` runs a week; no lines | Low. Adds a sentence |
-| 9 | Fix the manual's token test to count 2.6 characters to a token | Nothing; it makes the budget true | None |
-| 10 | Decide on remotes: 2,289 lines with tests for 23 typed calls, the most code per call in the repo | Up to 2,289 lines if they move out of the core | High. In use, if rarely; not a cut to make from counts alone |
-| 11 | End the `registry_mismatch` experiment: 4,028 records in the window answer whether `workers.json` and `claude agents` agree | About 100 lines and 7% of the event log | Low. Needs the answer read first |
+| # | Change | Saves | Risk | Status |
+| --- | --- | --- | --- | --- |
+| 1 | Split the manual: `reeve --skill` keeps the opening, heavy, messages, the report and handoffs; the "Named workers" section moves to `reeve --skill workers`, named in one line. Drop "Sandbox", the `NAME@REMOTE` sentence and the flags nobody passes (`--force`, `--bg`, `--worktree`, `usage --max`) | About 1,200 of 1,981 tokens for the at least 208 of 250 reading transcripts that start no worker; about 150 for the rest | Low. A session that starts its first worker reads one more text | Done, #113 |
+| 2 | Write the manual into the skill file itself, as `setup` already rewrites the stub per version | A tool call and 125 tokens per reading session (245 in the window) | Low. A stale file after an upgrade, which `setup --check` already reports | Open |
+| 3 | Take the sandbox out of the binary: `run --sandbox`, `sandbox build`, `ls`, `exec`, `down` and seven options | About 650 lines with tests, 89 manual tokens, seven options in `run --help` | Low to medium. No use in six weeks of events, but it is the only isolation reeve offers; it could live on as a script in `sandbox/` | Decided against: the sandbox stays (#114) |
+| 4 | Drop the session-start worker list for workers with their own task; keep it for the user's sessions, as the waiting list already is | Up to 224 tokens per worker start, 564 in the window | Low | Open |
+| 5 | Remove `heavy --slots`, `--min-free`, `--min-disk` and `--express` as flags and keep their env vars and `heavy slots` | About a quarter of the `heavy --help` text, read 185 times; about 30 lines | Low. Never passed by an agent | Open |
+| 6 | Remove `wait`, and point the manual's "gone" line at `watch` | About 40 lines, one command | Low. 5 of 5 runs failed | Done, #115 |
+| 7 | Remove `pr` and its sentence in the manual | 203 lines, about 40 tokens | Low to medium. 0 uses in the window, 11 since 26 Oct; it exists for a denial that may come back | Done, #115 |
+| 8 | Say in the manual and in `heavy --help` that a backgrounded `reeve heavy` ends with its job, so nothing needs polling; let `heavy follow` take a label | Most of 27,000 `heavy ls` runs a week; no lines | Low. Adds a sentence | Open |
+| 9 | Fix the manual's token test to count 2.6 characters to a token | Nothing; it makes the budget true | None | Done, #113 |
+| 10 | Decide on remotes: 2,289 lines with tests for 23 typed calls, the most code per call in the repo | Up to 2,289 lines if they move out of the core | High. In use, if rarely; not a cut to make from counts alone | Open |
+| 11 | End the `registry_mismatch` experiment: 4,028 records in the window answer whether `workers.json` and `claude agents` agree | About 100 lines and 7% of the event log | Low. Needs the answer read first | Open |
 
 Not recommended: touching `inbox show` (524 calls), `heavy stop` (223), `close --preserve` (34), `ls --all` (50), `heavy follow` or `heavy slots`. They are used.
 
