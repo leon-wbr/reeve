@@ -81,9 +81,14 @@ pub fn successor_prompt(file: &Path) -> String {
 }
 
 /// The session that is handing off, if reeve started it (`workers::own_worker`). Sessions the
-/// user started by hand are not reeve's to close.
+/// user started by hand are not reeve's to close, nor is a pane worker's conversation resumed
+/// outside its pane, whose worktree is in use there.
 pub fn predecessor<'a>(all: &'a [Worker], c: &Caller) -> Option<&'a Worker> {
-    workers::own_worker(all, c)
+    workers::own_worker(all, c).filter(|w| {
+        w.backend != workers::Backend::Pane
+            || c.pane.as_ref() == Some(&w.handle)
+                && (w.terminal.is_none() || w.terminal == c.terminal)
+    })
 }
 
 /// What a predecessor's tab shows. `text` is the pane read; the handoff shows in it as the
@@ -727,6 +732,23 @@ mod tests {
         assert_eq!(name(&in_pane("w1:p2", "t1")).as_deref(), Some("old"));
         assert_eq!(name(&in_pane("w1:p9", "t1")), None);
         assert_eq!(name(&Caller::default()), None);
+    }
+
+    #[test]
+    fn a_pane_workers_conversation_resumed_outside_its_pane_is_no_predecessor() {
+        let mut old = pane_w("old", "w1:p2", "t1");
+        old.session = Some("s1".into());
+        let resumed = |c: Caller| Caller {
+            claude_session: Some("s1".into()),
+            ..c
+        };
+        let name = |c: Caller| predecessor(std::slice::from_ref(&old), &c).map(|w| w.name.clone());
+        assert_eq!(name(resumed(Caller::default())), None);
+        assert_eq!(name(resumed(in_pane("w1:p2", "t9"))), None);
+        assert_eq!(
+            name(resumed(in_pane("w1:p2", "t1"))).as_deref(),
+            Some("old")
+        );
     }
 
     #[test]

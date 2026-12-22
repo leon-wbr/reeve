@@ -1612,6 +1612,17 @@ fn a_worker_keeps_its_session_through_a_restore_and_a_nested_session() {
     cleared[1].1 = "p-9";
     starts("clear", &cleared);
     assert_eq!(worker_field(&root, "a", "session"), "s-cleared");
+    set_worker(&root, "a", serde_json::json!({"session": "s-wrong"}));
+    starts("compact", &cleared);
+    assert_eq!(worker_field(&root, "a", "session"), "s-cleared");
+    // It has reported; the user resumes its conversation in a tab of their own.
+    settled_report(&root, "a", "done\nGreen.", 5);
+    let own_tab = [
+        ("HERDR_PANE_ID", "p-10"),
+        ("CLAUDE_CODE_SESSION_ID", "s-cleared"),
+    ];
+    starts("resume", &own_tab);
+    assert_eq!(worker_field(&root, "a", "handle"), "p-9");
 }
 
 #[test]

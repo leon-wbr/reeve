@@ -291,7 +291,7 @@ pub fn follow_targets(
     worker: Option<String>,
     session: Option<String>,
 ) -> Result<(Vec<String>, Option<String>), String> {
-    let own = to.is_none() || to == worker;
+    let own = to.is_none() || worker.is_none() || to == worker;
     let name = to.or(worker);
     let unnamed = name.is_none();
     let names: Vec<String> = name.into_iter().chain(session.filter(|_| own)).collect();
@@ -453,8 +453,11 @@ mod tests {
         let own = vec!["main-1".to_string(), "session-e0".into()];
         assert_eq!(me(None), (own.clone(), None));
         // What the start hint tells it to run: its name, so its reports still arrive.
-        assert_eq!(me(s("main-1")), (own, None));
+        assert_eq!(me(s("main-1")), (own.clone(), None));
         assert_eq!(me(s("fix-a")), (vec!["fix-a".into()], None));
+        // A session reeve only took for main-1 follows it by name, and has no worker of its own.
+        let guessed = follow_targets(s("main-1"), None, s("session-e0")).unwrap();
+        assert_eq!(guessed, (own.clone(), None));
         // A session that is no worker still gets the reports of workers it started.
         let (names, warning) = follow_targets(None, None, s("session-e0")).unwrap();
         assert_eq!(names, ["session-e0"]);

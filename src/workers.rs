@@ -1102,6 +1102,7 @@ fn after_trust(r: &Registry, w: &Worker, tab: &str, argv: &[String]) -> io::Resu
                 r.set(&w.name, w.started, |w| {
                     w.starting = true;
                     w.started = again;
+                    w.session = None;
                 })?;
                 return start(r, &w.name, Some(tab), argv);
             }
@@ -1210,14 +1211,18 @@ impl Caller {
 /// Records on worker `w` what its session `c` knows about itself, at session start: its session
 /// id, and the pane and terminal it runs in, which are new after Herdr restored it. A `claude -p`
 /// run in the worker's shell starts under the worker's name too, so an id is replaced only when
-/// the session was cleared (`source` in the hook's payload), which gives it a new one.
+/// the session was cleared, which gives it a new one, or compacted (`source` in the hook's
+/// payload). A worker that finished keeps its old pane: the user who resumes its conversation
+/// elsewhere would lose that tab to autoclose.
 pub fn record_session(r: &Registry, w: &Worker, c: &Caller, source: &str) -> io::Result<()> {
     let mut new = w.clone();
     let id = c.session(w.agent);
-    if w.session.is_none() || source == "clear" {
+    if w.session.is_none() || matches!(source, "clear" | "compact") {
         new.session = id.map(String::from).or(new.session);
     }
     if w.backend == Backend::Pane
+        && !w.dismissed
+        && !w.report.exists()
         && id.is_some()
         && new.session.as_deref() == id
         && let (Some(pane), Some(terminal)) = (&c.pane, &c.terminal)
