@@ -556,7 +556,7 @@ pub fn estimate(a: &Allowance, now: u64, cost_spend: Option<f64>) -> Estimate {
         } else {
             0.0
         },
-        planned_usd: if rolled {
+        planned_usd: if rolled || a.planned.is_empty() {
             0.0
         } else {
             a.planned.iter().map(|p| p.budget_usd).sum()
@@ -1052,6 +1052,15 @@ pub fn plan_at(
 
 pub fn plan_cmd(name: &str, what: &str, usd: f64, now: u64) -> std::io::Result<String> {
     plan_at(&ledger_path()?, &seed_path()?, name, what, usd, now)
+}
+
+pub fn clear_cmd(name: &str) -> std::io::Result<String> {
+    let path = ledger_path()?;
+    let (mut ledger, _) = load_for_write_at(&path, &seed_path()?)?;
+    let a = find_or_err(&mut ledger, name)?;
+    a.planned.clear();
+    save_at(&path, &ledger)?;
+    Ok(format!("{name} planned spends cleared"))
 }
 
 /// `reeve allowance`: one block per allowance, with its planned spends and last 3 drifts.

@@ -107,13 +107,17 @@ fn reeve_with(dir: &Path, from: &Path, args: &[&str], env: &[(&str, &str)]) -> O
 }
 
 fn command(dir: &Path, from: &Path, args: &[&str], env: &[(&str, &str)]) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_reeve"));
+    // REEVE_BENCH_BIN runs a bench below against another build, such as the installed main.
+    let bin = std::env::var("REEVE_BENCH_BIN").unwrap_or(env!("CARGO_BIN_EXE_reeve").into());
+    let mut c = Command::new(bin);
     c.args(args)
         .current_dir(from)
         .env("PATH", fakes(dir))
         .env("XDG_STATE_HOME", dir.join("state"))
         .env("REEVE_HOME", dir.join("reeve-home"))
         .env("REEVE_EVENTS", dir.join("events.jsonl"))
+        .env("REEVE_HEAVY_DIR", dir.join("heavy"))
+        .env_remove("REEVE_HEAVY")
         .env("CLAUDE_CONFIG_DIR", dir.join("claude-config"))
         .env("CODEX_HOME", dir.join("codex-home"))
         // No detached `reeve autoclose` outlives a test; a test turns it on with its own env.
@@ -433,6 +437,74 @@ fn a_named_watch_reports_final_states_once_and_exits() {
     let o = reeve(&root, &project, &["watch", "a", "nope"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("no worker nope"));
+}
+
+#[test]
+fn watch_reports_a_usage_limit_at_once_while_the_workers_heavy_job_runs() {
+    use std::io::BufRead;
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    registry(&root, &["cx"]);
+    let file = root.join("state/reeve/workers.json");
+    let mut all: Value = serde_json::from_str(&read(file.clone())).unwrap();
+    all[0]["agent"] = "codex".into();
+    std::fs::write(&file, all.to_string()).unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"codex","agent_status":"done"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pane-text"),
+        "■ You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit\n\
+         https://chatgpt.com/settings/usage to purchase more credits or try again at 6:52\n\
+         PM.\n\n› Ask Codex to do anything\n",
+    )
+    .unwrap();
+    let job = |script: &str| {
+        let env = [("REEVE_WORKER", "cx"), ("HERDR_PANE_ID", "p-cx")];
+        command(&root, &project, &["heavy", "--", "sh", "-c", script], &env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap()
+    };
+    let mut heavy = job("touch up; while [ -f up ]; do sleep 0.1; done");
+    wait_for(&project.join("up"));
+    let mut watch = command(&root, &project, &["watch", "cx"], &[])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = std::io::BufReader::new(watch.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in out.lines().map_while(Result::ok) {
+            let _ = tx.send(line);
+        }
+    });
+    let first = rx.recv_timeout(std::time::Duration::from_secs(30));
+    let polls = || read(root.join("herdr.log")).matches("pane list").count();
+    let seen = polls();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while first.is_ok() && polls() < seen + 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let more: Vec<String> = rx.try_iter().collect();
+    watch.kill().unwrap();
+    watch.wait().unwrap();
+    std::fs::remove_file(project.join("up")).unwrap();
+    heavy.wait().unwrap();
+    let line = first.expect("no watch line while the worker's heavy job ran");
+    assert!(
+        line.starts_with("cx idle on usage limit (try again at 6:52 PM): "),
+        "{line}"
+    );
+    assert!(line.contains("`reeve send cx \"TEXT\"`"), "{line}");
+    assert!(line.contains("`reeve run --agent claude"), "{line}");
+    assert!(more.is_empty(), "said again: {more:?}");
 }
 
 #[test]
@@ -784,6 +856,38 @@ fn a_codex_worker_that_exits_without_a_report_is_gone_with_how_to_resume_it() {
         "{err}"
     );
     assert!(ls_line(&root, &project, "cx").contains(" gone "));
+}
+
+#[test]
+fn codex_question_overrides_working() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"codex","agent_status":"working"}}}"#,
+    )
+    .unwrap();
+    let o = reeve(
+        &root,
+        &project,
+        &[
+            "run", "--name", "cx", "--pane", "--agent", "codex", "--", "go",
+        ],
+    );
+    assert!(o.status.success());
+    started(&root, "cx");
+    for tab in [
+        "• Working (5m 15s • esc to interrupt)\n\n• Queued follow-up inputs\n  ? 1 question\n    ⇧← to answer\n\n› Ask Codex to do anything",
+        "› 1. First\n  2. Second\n  3. Other\nenter submit ⌃] skip ⇧→ main prompt",
+    ] {
+        std::fs::write(root.join("pane-text"), tab).unwrap();
+        assert_eq!(ls_state(&root, &project, "cx"), "blocked");
+        let sent = reeve(&root, &project, &["send", "cx", "hello"]);
+        assert!(sent.status.success());
+        assert!(String::from_utf8_lossy(&sent.stderr).contains("does not answer"));
+    }
+    std::fs::write(root.join("pane-text"), "• Working").unwrap();
+    assert_eq!(ls_state(&root, &project, "cx"), "running");
 }
 
 #[test]
@@ -1932,4 +2036,108 @@ fn a_prompt_file_that_cannot_be_read_starts_nothing() {
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("--prompt-file nope.md"), "{err}");
     assert!(read(root.join("claude.log")).is_empty());
+}
+
+#[test]
+fn the_follower_nudges_a_worker_stopped_on_an_api_error_once_the_api_answers() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"claude","agent_status":"idle"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pane-text"),
+        "⏺ Bash(cargo test)\n  ⎿  API Error: Can't reach the API server\n\n> \n",
+    )
+    .unwrap();
+    let o = reeve(
+        &root,
+        &project,
+        &["run", "--name", "w", "--pane", "--", "go"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    started(&root, "w");
+    let api = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = api.local_addr().unwrap().to_string();
+    let env = [
+        ("REEVE_NET_CHECK", addr.as_str()),
+        ("REEVE_AUTO_CLOSE", "1"),
+    ];
+    let mut follower = command(&root, &project, &["autoclose", "w"], &env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let nudge = "pane run p1 reeve: the API answers again.";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !read(root.join("herdr.log")).contains(nudge) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    // A second pass inside the gap types nothing more.
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    let _ = follower.kill();
+    let _ = follower.wait();
+    let herdr = read(root.join("herdr.log"));
+    assert_eq!(herdr.matches(nudge).count(), 1, "{herdr}");
+}
+
+/// The outage replay for the nudge's benchmark: a worker stopped on an API error, its follower
+/// running, and the API back after a pass that found it down. Prints when a line was typed into
+/// its tab, or that nothing was within a minute, which leaves the nudge to the person or the
+/// orchestrator. `REEVE_BENCH_BIN=$(command -v reeve) cargo test --test run -- --ignored
+/// bench_nudge --nocapture` runs it against the installed build.
+#[test]
+#[ignore]
+fn bench_nudge_after_an_outage() {
+    let (d, project, _elsewhere) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("pane.json"),
+        r#"{"result":{"pane":{"agent":"claude","agent_status":"idle"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pane-text"),
+        "⏺ Bash(cargo test)\n  ⎿  API Error: Can't reach the API server\n\n> \n",
+    )
+    .unwrap();
+    let o = reeve(
+        &root,
+        &project,
+        &["run", "--name", "w", "--pane", "--", "go"],
+    );
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    started(&root, "w");
+    let down = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = down.local_addr().unwrap().to_string();
+    drop(down);
+    let env = [
+        ("REEVE_NET_CHECK", addr.as_str()),
+        ("REEVE_AUTO_CLOSE", "1"),
+    ];
+    let mut follower = command(&root, &project, &["autoclose", "w"], &env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(13));
+    let _api = std::net::TcpListener::bind(&addr).unwrap();
+    let back = std::time::Instant::now();
+    let typed = || read(root.join("herdr.log")).contains("pane run p1 ");
+    while !typed() && back.elapsed() < std::time::Duration::from_secs(60) {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = follower.kill();
+    let _ = follower.wait();
+    match typed() {
+        true => println!(
+            "bench nudge: typed {} ms after the API came back",
+            back.elapsed().as_millis()
+        ),
+        false => println!("bench nudge: nothing typed within 60 s; 1 intervention needed"),
+    }
 }
