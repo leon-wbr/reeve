@@ -188,26 +188,26 @@ pub fn list(from: Option<&str>, to: Option<&str>, unanswered: bool, all: bool) -
     Ok(0)
 }
 
-/// Unread messages sent here to the worker `name`, oldest first. Only local ones: text from a
-/// remote is never handed to an agent unasked. Expired ones stay for `reeve inbox` to show.
-pub fn for_worker(store: &Store, name: &str, now: u64) -> Vec<Value> {
-    msg::list(&store.inbox())
-        .into_iter()
-        .filter(|m| for_a_worker(m, now) && msg::field(m, "to") == name)
-        .collect()
+/// Unread messages sent here to any worker, oldest first. Only local ones: text from a remote is
+/// never handed to an agent unasked. Expired ones stay for `reeve inbox` to show.
+pub fn unread(store: &Store, now: u64) -> Vec<Value> {
+    let mut all = msg::list(&store.inbox());
+    all.retain(|m| m.get("via").is_none() && !msg::expired(m, now));
+    all
 }
 
-fn for_a_worker(m: &Value, now: u64) -> bool {
-    m.get("via").is_none() && !msg::expired(m, now)
+/// The [`unread`] ones to the worker `name`.
+pub fn for_worker(store: &Store, name: &str, now: u64) -> Vec<Value> {
+    let mut all = unread(store, now);
+    all.retain(|m| msg::field(m, "to") == name);
+    all
 }
 
 /// Unread messages per worker name, for `reeve ls`.
 pub fn unread_counts(store: &Store, now: u64) -> HashMap<String, usize> {
     let mut n = HashMap::new();
-    for m in msg::list(&store.inbox()) {
-        if for_a_worker(&m, now) {
-            *n.entry(msg::field(&m, "to").to_string()).or_insert(0) += 1;
-        }
+    for m in unread(store, now) {
+        *n.entry(msg::field(&m, "to").to_string()).or_insert(0) += 1;
     }
     n
 }
@@ -215,9 +215,16 @@ pub fn unread_counts(store: &Store, now: u64) -> HashMap<String, usize> {
 /// Takes the unread messages for `name` out of the inbox, oldest first. A message another
 /// reader claimed first is left to it, so each one is shown exactly once.
 pub fn claim(store: &Store, name: &str, now: u64) -> Vec<Value> {
-    for_worker(store, name, now)
-        .into_iter()
+    claim_from(store, &unread(store, now), name)
+}
+
+/// [`claim`] from the messages [`unread`] just read, for a caller with several names.
+pub fn claim_from(store: &Store, unread: &[Value], name: &str) -> Vec<Value> {
+    unread
+        .iter()
+        .filter(|m| msg::field(m, "to") == name)
         .filter(|m| store.mark_read(msg::field(m, "id")).unwrap_or(false))
+        .cloned()
         .collect()
 }
 
