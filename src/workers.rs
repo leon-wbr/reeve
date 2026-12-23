@@ -1876,6 +1876,9 @@ struct Listing {
     ids: Vec<String>,
     at: Instant,
     sessions: Option<Arc<Vec<Value>>>,
+    /// It and the one before it both say that all of `ids` have ended. One alone may have come
+    /// too early to show a session that just started.
+    settled: bool,
 }
 
 /// How often a watch asks again about background sessions that have all ended: one can come
@@ -1883,12 +1886,32 @@ struct Listing {
 const ENDED_RECHECK: Duration = Duration::from_secs(60);
 
 impl Listing {
-    /// Whether it still answers for `ids`, `age` after it was asked. While one of them lives, only
+    fn new(ids: &[&str], sessions: Option<Arc<Vec<Value>>>, before: Option<&Listing>) -> Listing {
+        let mut l = Listing {
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            at: Instant::now(),
+            sessions,
+            settled: false,
+        };
+        l.settled = l.all_ended() && before.is_some_and(|b| b.ids == l.ids && b.all_ended());
+        l
+    }
+
+    fn all_ended(&self) -> bool {
+        let sessions = self.sessions.as_deref().map(Vec::as_slice);
+        let ended = |id: &String| bg_in(sessions, id) == Agent::Absent;
+        self.ids.iter().all(ended)
+    }
+
+    /// Whether it still answers for `ids`, `age` after it was asked. Until it is settled, only
     /// for the rest of a command that asks twice, and never for a watch's next poll.
     fn answers(&self, ids: &[&str], age: Duration) -> bool {
-        let sessions = self.sessions.as_deref().map(Vec::as_slice);
-        let ended = ids.iter().all(|id| bg_in(sessions, id) == Agent::Absent);
-        self.ids == ids && age < if ended { ENDED_RECHECK } else { POLL / 2 }
+        let good_for = if self.settled {
+            ENDED_RECHECK
+        } else {
+            POLL / 2
+        };
+        self.ids == ids && age < good_for
     }
 }
 
@@ -1901,11 +1924,7 @@ fn claude_list(ids: &[&str]) -> Option<Arc<Vec<Value>>> {
     }
     let p = probe("claude", ["agents", "--json"]);
     let sessions = listed(p.as_deref().map_err(|e| e.as_str())).map(Arc::new);
-    *last = Some(Listing {
-        ids: ids.iter().map(|s| s.to_string()).collect(),
-        at: Instant::now(),
-        sessions: sessions.clone(),
-    });
+    *last = Some(Listing::new(ids, sessions.clone(), last.as_ref()));
     sessions
 }
 
@@ -4696,26 +4715,24 @@ mod tests {
     }
 
     #[test]
-    fn a_session_list_answers_once_more_while_one_lives_and_for_a_minute_once_all_ended() {
-        let list = |state: &str| Listing {
-            ids: vec!["a1".into()],
-            at: Instant::now(),
-            sessions: Some(Arc::new(vec![
-                serde_json::json!({"id": "a1", "state": state}),
-            ])),
+    fn a_session_list_answers_for_a_minute_once_two_in_a_row_say_all_ended() {
+        let list = |state: &str, before: Option<&Listing>| {
+            let sessions = vec![serde_json::json!({"id": "a1", "state": state})];
+            Listing::new(&["a1"], Some(Arc::new(sessions)), before)
         };
-        let live = list("working");
+        let live = list("working", None);
         assert!(live.answers(&["a1"], Duration::ZERO));
         assert!(!live.answers(&["a1"], POLL), "a watch's next poll asks");
-        let ended = list("stopped");
-        assert!(ended.answers(&["a1"], POLL));
-        assert!(!ended.answers(&["a1"], ENDED_RECHECK));
-        assert!(!ended.answers(&["a1", "b2"], POLL), "a new worker");
-        let failed = Listing {
-            sessions: None,
-            ..list("stopped")
-        };
+        let first = list("stopped", Some(&live));
+        assert!(!first.answers(&["a1"], POLL), "it may have come too early");
+        let second = list("stopped", Some(&first));
+        assert!(second.answers(&["a1"], POLL));
+        assert!(!second.answers(&["a1"], ENDED_RECHECK));
+        assert!(!second.answers(&["a1", "b2"], POLL), "a new worker");
+        let failed = Listing::new(&["a1"], None, Some(&second));
         assert!(!failed.answers(&["a1"], POLL), "a failed call says nothing");
+        assert!(!list("stopped", Some(&failed)).answers(&["a1"], POLL));
+        assert!(!list("working", Some(&second)).answers(&["a1"], POLL));
     }
 
     #[test]

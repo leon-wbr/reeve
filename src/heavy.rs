@@ -2049,7 +2049,10 @@ mod tests {
             let now = q.stamp();
             assert_ne!(last, now, "{what}");
             last = now;
+            // Some filesystems' clocks tick only every 10 ms.
+            std::thread::sleep(Duration::from_millis(20));
         };
+        std::thread::sleep(Duration::from_millis(20));
         let mut t = q.enqueue(&entry(1, "a", 1)).unwrap();
         moved("a waiter joined");
         let run = slot(q.try_claim(&mut t, &gate(1)).unwrap());
