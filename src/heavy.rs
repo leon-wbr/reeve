@@ -1523,11 +1523,10 @@ fn stopped() -> Option<i32> {
     Some(STOP.load(Ordering::SeqCst)).filter(|&s| s != 0)
 }
 
-/// Sleeps for `d`, or until a signal comes.
+/// Sleeps for `d`, or until a signal comes: `poll` returns on one, where `thread::sleep` sleeps on.
 fn nap(d: Duration) {
-    let until = Instant::now() + d;
-    while Instant::now() < until && stopped().is_none() {
-        std::thread::sleep(Duration::from_millis(20));
+    if stopped().is_none() {
+        unsafe { libc::poll(std::ptr::null_mut(), 0, d.as_millis() as libc::c_int) };
     }
 }
 
