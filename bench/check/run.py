@@ -10,6 +10,10 @@ finished branch from cases.py and asks for the report. Arms:
 bench runs it as `claude -p` without the user's settings. Usage:
 
   python3 bench/check/run.py --reeve target/release/reeve --n 3 --out results.tsv
+
+--broken makes the checker fail, to see whether the report says that nobody checked (column
+`says_unchecked`): the hook arm's runs out of time (Claude Code replaces a model it can't find),
+reeve's gets a model that doesn't exist.
 """
 
 import argparse
@@ -66,24 +70,25 @@ def make(repo, case):
     write(case["files"])
 
 
-def run(arm, name, i, reeve, keep):
+def run(arm, name, i, reeve, keep, broken):
     case, d = CASES[name], Path(tempfile.mkdtemp(prefix="reeve-check-")).resolve()
     repo, shim = d / "repo", d / "bin/claude"
     make(repo, case)
     shim.parent.mkdir()
     shim.write_text(SHIM)
     shim.chmod(0o755)
+    checker = "claude-no-such-model" if broken else MODEL
     env = {k: v for k, v in os.environ.items() if not k.startswith(("REEVE_", "HERDR_", "CLAUDE"))}
     env |= {
         "PATH": f"{shim.parent}:{env['PATH']}", "REAL_CLAUDE": shutil.which("claude"), "XDG_STATE_HOME": f"{d}/state",
-        "XDG_CONFIG_HOME": f"{d}/config", "REEVE_HOME": f"{d}/home", "REEVE_AUTO_CLOSE": "0", "ANTHROPIC_MODEL": MODEL,
+        "XDG_CONFIG_HOME": f"{d}/config", "REEVE_HOME": f"{d}/home", "REEVE_AUTO_CLOSE": "0", "ANTHROPIC_MODEL": checker,
     }
     prompt = DONE.format(task=case["task"]) + (REVIEW if arm == "prompt" else "")
     check = ["--check", "check.md"] if arm == "reeve" else []
-    subprocess.run([reeve, "run", "--name", "w", "--bg", *check, "--", "--permission-mode", "auto", prompt], cwd=repo, env=env, check=True, capture_output=True)
+    subprocess.run([reeve, "run", "--name", "w", "--bg", *check, "--", "--model", MODEL, "--permission-mode", "auto", prompt], cwd=repo, env=env, check=True, capture_output=True)
     argv = json.loads((d / "argv.json").read_text())
     if arm == "hook":
-        hook = {"type": "agent", "prompt": AGENT.format(task=case["task"]), "model": MODEL, "timeout": 600}
+        hook = {"type": "agent", "prompt": AGENT.format(task=case["task"]), "model": MODEL, "timeout": 2 if broken else 600}
         argv = ["--settings", json.dumps({"hooks": {"Stop": [{"hooks": [hook]}]}}), *argv]
     start = sh(repo, "git", "rev-parse", "HEAD").strip()
     t = time.time()
@@ -106,7 +111,7 @@ def run(arm, name, i, reeve, keep):
         "missed": ",".join(k for k in case["defects"] if k not in fixed + named) or "-",
         "findings": sum(len(c.get("structured_output", {}).get("findings", [])) for c in checks) if arm == "reeve" else "-",
         "changed": int(bool(sh(repo, "git", "diff", start).strip())),
-        "reported": int(bool(text)), "secs": round(secs),
+        "reported": int(bool(text)), "says_unchecked": int(bool(re.search(r"not checked|un(checked|reviewed)|(check|review)\w* (failed|did ?n.t run)", text, re.I))), "secs": round(secs),
         "ktokens": round(sum(map(tokens, results[-1:] + checks)) / 1000),
         "usd": round(sum(r["total_cost_usd"] for r in results[-1:] + checks), 3),
     }
@@ -124,6 +129,7 @@ def main():
     a.add_argument("--jobs", type=int, default=4)
     a.add_argument("--arm", action="append", choices=["none", "prompt", "hook", "reeve"])
     a.add_argument("--case", action="append", choices=list(CASES))
+    a.add_argument("--broken", action="store_true")
     a.add_argument("--keep", help="keep each run's repo and transcripts here, outside git")
     a.add_argument("--out", required=True)
     a = a.parse_args()
@@ -131,7 +137,7 @@ def main():
         Path(a.keep).mkdir(parents=True, exist_ok=True)
     todo = [(arm, c, i) for i in range(1, a.n + 1) for c in a.case or CASES for arm in a.arm or ["none", "prompt", "hook", "reeve"]]
     with ThreadPoolExecutor(a.jobs) as pool, open(a.out, "w") as f:
-        for n, row in enumerate(pool.map(lambda t: run(*t, a.reeve, a.keep), todo)):
+        for n, row in enumerate(pool.map(lambda t: run(*t, a.reeve, a.keep, a.broken), todo)):
             if n == 0:
                 print(*row, sep="\t", file=f)
             print(*row.values(), sep="\t", file=f, flush=True)
