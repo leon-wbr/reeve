@@ -499,7 +499,8 @@ fn start(r: &Registry, name: &str, job: &Job) -> io::Result<i32> {
     Err(io::Error::other(format!("{worker} didn't start: {why}")))
 }
 
-/// Why `kind` would stop at its first turn: a background session starts without a login too.
+/// Why `kind` would stop at its first turn. A background session starts without a login too, and
+/// then sits blocked, which would hold up every later start.
 fn signed_out(kind: Kind) -> Option<String> {
     let (args, login) = match kind {
         Kind::Codex => (["login", "status"], "codex login"),
