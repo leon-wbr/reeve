@@ -160,12 +160,14 @@ pub fn adopt(r: &Registry, store: &Store, old: &[String], next: &str) -> io::Res
     Ok(())
 }
 
-/// A sweep for a hook or a loop: never fails, never prints.
+/// A sweep for a hook or a loop, which also brings back parked workers: never fails, never prints.
 pub fn quietly() {
     let (Ok(dir), Ok(store)) = (Registry::default_dir(), Store::open()) else {
         return;
     };
-    let _ = sweep(&Registry::at(dir), &store, SystemTime::now());
+    let r = Registry::at(dir);
+    let _ = sweep(&r, &store, SystemTime::now());
+    crate::park::sweep(&r);
 }
 
 #[cfg(test)]

@@ -72,7 +72,7 @@ pub fn due(f: &Facts, grace: u64) -> Outcome {
         return Outcome::Not;
     }
     match f.agent {
-        Agent::Absent => return Outcome::Not,
+        Agent::Absent | Agent::Parked => return Outcome::Not,
         Agent::Working | Agent::Blocked | Agent::Unknown => return Outcome::Not,
         Agent::Idle => {}
     }

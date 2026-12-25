@@ -101,7 +101,7 @@ fn lists(workers: &[Seen]) -> Lists<'_> {
         let when = workers::age(w.age);
         let line = match w.state {
             State::Blocked => format!("blocked, {when}: answer it {}", w.answer),
-            State::Starting | State::Running | State::Idle | State::Unknown => {
+            State::Starting | State::Running | State::Idle | State::Parked | State::Unknown => {
                 l.running.push(w);
                 continue;
             }

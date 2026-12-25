@@ -222,7 +222,7 @@ pub fn add_hook(settings: &mut Value, k: Kind) -> Result<bool, String> {
 /// `heavy`: it runs any command, so its rule would let any command past the classifier. `run`
 /// and `handoff` refuse agent flags that skip permission checks on the host
 /// (`run::unchecked_flag`).
-const ALLOWED: [&str; 14] = [
+const ALLOWED: [&str; 16] = [
     "ls",
     "watch",
     "report",
@@ -233,6 +233,8 @@ const ALLOWED: [&str; 14] = [
     "doctor",
     "rm",
     "inbox",
+    "park",
+    "unpark",
     "waiting",
     "usage",
     "allowance",

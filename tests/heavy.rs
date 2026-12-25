@@ -700,6 +700,60 @@ fn in_a_terminal_the_command_can_read_from_it() {
     assert!(stdout(&finish(c, 10)).contains("read it"));
 }
 
+/// Only one waiter looks at the queue; the others sleep until it calls them. So they must notice
+/// when it is gone, however it went, and the line must still move in order.
+#[test]
+fn the_line_moves_on_in_order_when_the_waiter_that_leads_it_is_stopped_or_killed() {
+    for how in [libc::SIGTERM, libc::SIGKILL] {
+        let d = tempfile::tempdir().unwrap();
+        let state = d.path();
+        let holder = hold(state, "holder");
+        let order = state.join("order");
+        let mut waiters = vec![];
+        for i in 0..5 {
+            let label = format!("w{i}");
+            let script = format!("echo {i} >> {}", order.display());
+            let c = heavy(
+                state,
+                &["--slots", "1", "--express", "0", "--label", &label],
+            )
+            .args(["--", "sh", "-c", &script])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+            waiters.push(c);
+            wait_for("the waiter to queue", || files(state, "queue") == i + 1);
+        }
+        // The first to wait leads.
+        unsafe { libc::kill(pid_of(state, "w0"), how) };
+        finish(waiters.remove(0), 5);
+        wait_for("it to leave the queue", || {
+            !stdout(&run(state, &["ls"])).contains("w0")
+        });
+        let t = Instant::now();
+        stop(holder);
+        for (i, c) in waiters.into_iter().enumerate() {
+            let o = finish(c, 10);
+            assert!(o.status.success());
+            let err = String::from_utf8_lossy(&o.stderr);
+            assert!(i == 0 || err.contains("0 ahead, 1 running"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&order).unwrap(), "1\n2\n3\n4\n");
+        assert!(t.elapsed() < Duration::from_secs(20), "{:?}", t.elapsed());
+    }
+}
+
+#[test]
+fn a_follower_ends_at_once_when_the_runner_is_killed() {
+    let d = tempfile::tempdir().unwrap();
+    let holder = hold(d.path(), "holder");
+    let t = Instant::now();
+    unsafe { libc::kill(pid_of(d.path(), "holder"), libc::SIGKILL) };
+    let o = finish(holder, 5);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+}
+
 /// Runs `script` under `--lock key`; the script marks that it is inside with a directory named
 /// after the key and fails (exit 99) if another run on the same key is already inside. Slots are
 /// set explicitly: the default is a quarter of the cores, so a small CI runner has one, and then

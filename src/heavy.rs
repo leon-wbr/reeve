@@ -8,13 +8,15 @@
 //! background tasks under memory pressure, say) loses nothing: the job keeps its place, and the
 //! outcome is in `reeve heavy ls`, `reeve heavy follow`, and the worker's inbox.
 
+use crate::bell::{self, Bell, Pending};
 use crate::events::Event;
 use crate::mem::{self, Mem};
 use crate::sched::{self, Expect, History, Priority, Room, Turn};
 use crate::slots;
 use serde::{Deserialize, Serialize};
+use std::cell::{Cell, OnceCell};
 use std::fs::{self, File, OpenOptions, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -28,6 +30,15 @@ const POLL: Duration = Duration::from_millis(250);
 /// How often a waiter reads the queue when nothing in it changed, for what no file shows: freed
 /// memory, a crashed owner, a run that overran.
 const RECHECK: Duration = Duration::from_secs(2);
+/// How often the waiter that leads the line looks whether the queue changed. It is the only one
+/// that does, so this can be often.
+const LEAD: Duration = Duration::from_millis(50);
+/// How long a waiter sleeps before it checks for itself, should the one that leads be stuck.
+const ASLEEP: Duration = Duration::from_secs(30);
+/// How long a follower sleeps between looks for more output while there is some, doubled each time
+/// there is none up to `FOLLOW`. The job's end wakes it at once.
+const OUTPUT: Duration = Duration::from_millis(50);
+const FOLLOW: Duration = Duration::from_secs(1);
 /// How much nicer a `--priority low` command runs than the others.
 const LOW_NICE: libc::c_int = 10;
 /// How long a command may take to stop after a forwarded signal before it is killed.
@@ -125,17 +136,11 @@ pub enum Wait {
     Disk { free: f64, floor: f64 },
 }
 
-impl Wait {
-    /// Lines are printed when this changes, not every time the free memory figure moves.
-    fn kind(&self) -> (u8, usize, usize) {
-        match *self {
-            Wait::Ahead(n) => (0, n, 0),
-            Wait::Slots { ahead, running } => (1, ahead, running),
-            Wait::Memory { .. } => (2, 0, 0),
-            Wait::Exclusive { pid, .. } => (3, pid as usize, 0),
-            Wait::Lane { running } => (4, running, 0),
-            Wait::Disk { .. } => (5, 0, 0),
-        }
+/// What must change in a waiter's line for it to be printed again: not the free memory or disk.
+fn gist(why: &str) -> &str {
+    match why.split_once(" GB free") {
+        Some((start, _)) => start.split(':').next().unwrap_or(start),
+        None => why,
     }
 }
 
@@ -209,6 +214,13 @@ pub struct KeyLock {
 }
 
 impl KeyLock {
+    /// `file`, just locked, now saying that `me` holds it.
+    fn taken(mut file: File, me: &Entry) -> io::Result<KeyLock> {
+        file.set_len(0)?;
+        file.write_all(&serde_json::to_vec(me)?)?;
+        Ok(KeyLock { file })
+    }
+
     /// Lets the command (and what it starts) inherit the lock, so that it stays taken while
     /// any of them lives, even if reeve heavy is killed.
     fn inherit(&self) {
@@ -283,6 +295,11 @@ impl Queue {
         self.root.join("jobs")
     }
 
+    /// Where a waiting job's runner hears that it is its turn.
+    fn bell(&self, job: &str) -> PathBuf {
+        self.jobs_dir().join(job).join("bell")
+    }
+
     /// Joins the list of runs waiting for `e.lock`.
     pub fn wait_for_lock(&self, e: &Entry) -> io::Result<Held> {
         let name = format!("{:013}-{:010}.json", e.since, e.pid);
@@ -297,26 +314,26 @@ impl Queue {
     /// flock on a file, so it ends with the last process holding the file open, however that
     /// process ends.
     pub fn try_lock(&self, key: &str, me: &Entry) -> io::Result<Result<KeyLock, Option<Entry>>> {
-        let dir = self.locks_dir();
-        fs::create_dir_all(&dir)?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(dir.join(format!("{}.lock", encode_key(key))))?;
+        let f = self.key_file(key)?;
         match f.try_lock() {
-            Ok(()) => {
-                f.set_len(0)?;
-                f.write_all(&serde_json::to_vec(me)?)?;
-                Ok(Ok(KeyLock { file: f }))
-            }
+            Ok(()) => Ok(Ok(KeyLock::taken(f, me)?)),
             Err(TryLockError::WouldBlock) => {
                 // The holder writes its entry just after locking; until then it is unknown.
                 Ok(Err(serde_json::from_reader::<_, Entry>(&f).ok()))
             }
             Err(TryLockError::Error(e)) => Err(e),
         }
+    }
+
+    fn key_file(&self, key: &str) -> io::Result<File> {
+        let dir = self.locks_dir();
+        fs::create_dir_all(&dir)?;
+        OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(dir.join(format!("{}.lock", encode_key(key))))
     }
 
     pub fn enqueue(&self, e: &Entry) -> io::Result<Held> {
@@ -432,6 +449,41 @@ impl Queue {
             .collect()
     }
 
+    /// The ids of the jobs `worker` has running, queued or waiting for a lock.
+    pub fn jobs_of(&self, worker: &str) -> Vec<String> {
+        // In the order a job moves, so one that moves meanwhile is seen twice, not missed.
+        let mut ids: Vec<String> = [Self::lock_waiting, Self::waiting, Self::running]
+            .iter()
+            .flat_map(|list| list(self))
+            .filter(|e| e.worker.as_deref() == Some(worker))
+            .filter_map(|e| e.job)
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
+    /// How the job `id` ended, or None while its runner lives.
+    pub fn ended(&self, id: &str) -> Option<String> {
+        let dir = self.jobs_dir().join(id);
+        let Some(job) = read_json::<Job>(&dir.join("job.json")).filter(|_| msg_safe(id)) else {
+            return Some(format!("there is no heavy job {id}"));
+        };
+        // Asked before the result is read: a runner writes it before it goes.
+        let alive = runner_alive(&dir);
+        match read_json::<Outcome>(&dir.join("result.json")) {
+            Some(o) => Some(format!(
+                "heavy job {} ended with exit {} (`reeve heavy follow {id}` prints its output)",
+                job.label, o.code
+            )),
+            None if alive => None,
+            None => Some(format!(
+                "the runner of heavy job {} ({id}) is gone without a result",
+                job.label
+            )),
+        }
+    }
+
     /// Takes a slot for the ticket's owner if no exclusive run is going or ahead in line, nobody
     /// ahead could start, a slot it may use is free (an express one too, for a run expected to be
     /// short; see [`sched`]), and, when another heavy run is already going, enough memory is
@@ -451,16 +503,12 @@ impl Queue {
             .iter()
             .position(|w| w.pid == e.pid)
             .unwrap_or(waiting.len());
-        if let Some(Entry { label, pid, .. }) = self.exclusive() {
-            return Ok(Claim::Wait(Wait::Exclusive { label, pid }));
-        }
-        if waiting[..at].iter().any(|w| w.exclusive) {
-            return Ok(Claim::Wait(Wait::Ahead(at)));
-        }
-        if !e.exclusive
-            && let Some(wait) =
-                self.no_room(&e, &waiting[..at], gate, self.slots(gate, waiting.len()))
-        {
+        let runs = self.runs();
+        let slots = || {
+            self.live_slots(gate, runs.all.len(), waiting.len())
+                .or(gate.slots)
+        };
+        if let Some(wait) = runs.hold(&e, &waiting[..at], gate, slots) {
             return Ok(Claim::Wait(wait));
         }
         let slot = put(
@@ -475,77 +523,101 @@ impl Queue {
         Ok(Claim::Slot(Box::new(slot)))
     }
 
-    /// The slot count: the live one if set (stepped first in auto mode), else the waiter's own,
-    /// else auto mode starts. Called under the queue's lock, so waiters take turns stepping it.
-    fn slots(&self, gate: &Gate, waiting: usize) -> usize {
+    fn runs(&self) -> Runs {
+        let all = scan(&self.slots_dir());
+        let exclusive = all.iter().find(|(e, owned)| *owned && e.exclusive);
+        Runs {
+            exclusive: exclusive.map(|(e, _)| e.clone()),
+            all: all.into_iter().map(|(e, _)| e).collect(),
+        }
+    }
+
+    /// The live slot count if set, stepped first in auto mode. Unset, and with no count of the
+    /// waiter's own, auto mode starts. Called under the queue's lock, so waiters take turns
+    /// stepping it.
+    fn live_slots(&self, gate: &Gate, running: usize, waiting: usize) -> Option<usize> {
         let mut live = match (slots::read(&self.root), gate.slots) {
             (Some(live), _) => live,
-            (None, Some(n)) => return n,
+            (None, Some(_)) => return None,
             (None, None) => slots::Live::auto(default_slots(cores()), 1, cores(), now_ms()),
         };
-        let running = self.running().len();
         if live.tick(gate.load, gate.min_free_gb, running, waiting, now_ms()) {
             let _ = slots::write(&self.root, &live);
         }
-        live.slots
+        Some(live.slots)
     }
 
-    /// Why `e`, with `ahead` of it in line, can't start for lack of a slot or memory.
-    fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate, slots: usize) -> Option<Wait> {
-        let now = now_ms();
-        let running = self.running();
-        let (lane_running, others): (Vec<&Entry>, Vec<&Entry>) =
-            running.iter().partition(|r| r.lane);
-        let turn = if e.in_lane(now) {
-            let lane_ahead = ahead.iter().filter(|w| w.in_lane(now)).count();
-            match sched::lane_turn(lane_ahead, lane_running.len()) {
-                Turn::Full => {
-                    return Some(Wait::Lane {
-                        running: lane_running.len(),
-                    });
-                }
-                t => t,
-            }
-        } else {
-            let others: Vec<bool> = others.iter().map(|r| r.short(true, now)).collect();
-            let short: Vec<bool> = ahead
-                .iter()
-                .filter(|w| !w.in_lane(now))
-                .map(|w| w.short(false, now))
-                .collect();
-            let room = Room {
-                slots,
-                express: gate.express,
+    /// One look at the line for every job in it, so that only the waiter that leads needs to
+    /// look: rings the bell of each whose turn it is, records why each other one waits, and says
+    /// whether it is the turn of `me`, with `gate`.
+    fn look(&self, me: u32, gate: &Gate) -> io::Result<bool> {
+        let lock = self.lock()?;
+        let (waiting, runs) = (self.waiting(), self.runs());
+        // Asked once for the whole line, and only if someone in it gets that far.
+        let (free, disk) = (OnceCell::new(), OnceCell::new());
+        let live = Cell::new(None);
+        let (mut mine, mut turns, mut waits) = (false, vec![], vec![]);
+        for (at, e) in waiting.iter().enumerate() {
+            // One without a bell, in a terminal or of an older reeve, looks for itself.
+            let Some(id) = e.job.as_ref().filter(|id| self.bell(id).exists()) else {
+                continue;
             };
-            room.turn(&short, e.short(false, now), &others)
-        };
-        match turn {
-            Turn::Ahead => return Some(Wait::Ahead(ahead.len())),
-            Turn::Full => {
-                return Some(Wait::Slots {
-                    ahead: ahead.len(),
-                    running: running.len(),
-                });
+            let Some(job) = read_json::<Job>(&self.jobs_dir().join(id).join("job.json")) else {
+                continue;
+            };
+            let gate = Gate {
+                probe: &|| *free.get_or_init(gate.probe),
+                disk: &|| *disk.get_or_init(gate.disk),
+                ..job.gate(gate)
+            };
+            let slots = || {
+                if live.get().is_none() {
+                    live.set(self.live_slots(&gate, runs.all.len(), waiting.len()));
+                }
+                live.get().or(gate.slots)
+            };
+            match runs.hold(e, &waiting[..at], &gate, slots) {
+                None if e.pid == me => mine = true,
+                None => turns.push(id),
+                Some(w) => waits.push((e, id, w)),
             }
-            Turn::Go => {}
         }
-        if running.is_empty() {
-            return None;
+        for (e, id, w) in waits {
+            // One that just joined says its first line itself.
+            if self.why(e.pid).is_some() && self.say_why(e.pid, &w) {
+                let log = self.jobs_dir().join(id).join("err.log");
+                let _ = OpenOptions::new()
+                    .append(true)
+                    .open(log)
+                    .and_then(|mut f| f.write_all(format!("reeve heavy: {w}\n").as_bytes()));
+            }
         }
-        if let Some(free) = (gate.disk)().filter(|f| *f < gate.min_disk_gb) {
-            return Some(Wait::Disk {
-                free,
-                floor: gate.min_disk_gb,
-            });
+        drop(lock);
+        turns.iter().for_each(|id| bell::ring(&self.bell(id)));
+        Ok(mine)
+    }
+
+    /// Sleeps until it may be the turn of `me`. The waiter that holds `lead` looks after the whole
+    /// line meanwhile; the others sleep until it rings their bell, or it is gone and they lead.
+    fn await_turn(&self, me: u32, gate: &Gate, bell: &Bell, lead: &Pending) -> io::Result<()> {
+        while stopped().is_none() {
+            if !lead.held() {
+                bell.wait(ASLEEP);
+                if !lead.held() {
+                    return Ok(());
+                }
+                continue;
+            }
+            let seen = self.stamp();
+            if self.look(me, gate)? {
+                return Ok(());
+            }
+            let looked = Instant::now();
+            while looked.elapsed() < RECHECK && stopped().is_none() && self.stamp() == seen {
+                bell.wait(LEAD);
+            }
         }
-        if gate.min_free_gb <= 0.0 {
-            return None;
-        }
-        let free = (gate.probe)()?.free_gb();
-        (free < gate.min_free_gb).then_some(Wait::Memory {
-            free,
-            floor: gate.min_free_gb,
-        })
+        Ok(())
     }
 
     /// Rewrites a slot, e.g. to record the command's process group.
@@ -564,13 +636,19 @@ impl Queue {
         }
     }
 
-    fn say_why(&self, pid: u32, why: &str) {
+    /// Records why `pid` waits, for `ls`, and says whether its line is worth printing again.
+    fn say_why(&self, pid: u32, w: &Wait) -> bool {
+        let (why, before) = (w.to_string(), self.why(pid));
+        if before.as_ref() == Some(&why) {
+            return false;
+        }
         let dir = self.why_dir();
         let _ = fs::create_dir_all(&dir);
         let tmp = dir.join(format!(".{pid}.tmp"));
-        if fs::write(&tmp, why).is_ok() {
+        if fs::write(&tmp, &why).is_ok() {
             let _ = fs::rename(&tmp, dir.join(pid.to_string()));
         }
+        before.is_none_or(|b| gist(&b) != gist(&why))
     }
 
     fn why(&self, pid: u32) -> Option<String> {
@@ -630,6 +708,96 @@ impl Queue {
                 let _ = fs::remove_dir_all(&d);
             }
         }
+    }
+}
+
+/// What runs now, read once to judge any number of waiters.
+struct Runs {
+    all: Vec<Entry>,
+    /// As [`Queue::exclusive`].
+    exclusive: Option<Entry>,
+}
+
+impl Runs {
+    /// Why `e`, with `ahead` of it in line, can't start; None when it can.
+    fn hold(
+        &self,
+        e: &Entry,
+        ahead: &[Entry],
+        gate: &Gate,
+        slots: impl FnOnce() -> Option<usize>,
+    ) -> Option<Wait> {
+        if let Some(Entry { label, pid, .. }) = &self.exclusive {
+            return Some(Wait::Exclusive {
+                label: label.clone(),
+                pid: *pid,
+            });
+        }
+        if ahead.iter().any(|w| w.exclusive) {
+            return Some(Wait::Ahead(ahead.len()));
+        }
+        if e.exclusive {
+            return None;
+        }
+        self.no_room(e, ahead, gate, slots().unwrap_or(1))
+    }
+
+    /// Why `e`, with `ahead` of it in line, can't start for lack of a slot or memory.
+    fn no_room(&self, e: &Entry, ahead: &[Entry], gate: &Gate, slots: usize) -> Option<Wait> {
+        let now = now_ms();
+        let running = &self.all;
+        let (lane_running, others): (Vec<&Entry>, Vec<&Entry>) =
+            running.iter().partition(|r| r.lane);
+        let turn = if e.in_lane(now) {
+            let lane_ahead = ahead.iter().filter(|w| w.in_lane(now)).count();
+            match sched::lane_turn(lane_ahead, lane_running.len()) {
+                Turn::Full => {
+                    return Some(Wait::Lane {
+                        running: lane_running.len(),
+                    });
+                }
+                t => t,
+            }
+        } else {
+            let others: Vec<bool> = others.iter().map(|r| r.short(true, now)).collect();
+            let short: Vec<bool> = ahead
+                .iter()
+                .filter(|w| !w.in_lane(now))
+                .map(|w| w.short(false, now))
+                .collect();
+            let room = Room {
+                slots,
+                express: gate.express,
+            };
+            room.turn(&short, e.short(false, now), &others)
+        };
+        match turn {
+            Turn::Ahead => return Some(Wait::Ahead(ahead.len())),
+            Turn::Full => {
+                return Some(Wait::Slots {
+                    ahead: ahead.len(),
+                    running: running.len(),
+                });
+            }
+            Turn::Go => {}
+        }
+        if running.is_empty() {
+            return None;
+        }
+        if let Some(free) = (gate.disk)().filter(|f| *f < gate.min_disk_gb) {
+            return Some(Wait::Disk {
+                free,
+                floor: gate.min_disk_gb,
+            });
+        }
+        if gate.min_free_gb <= 0.0 {
+            return None;
+        }
+        let free = (gate.probe)()?.free_gb();
+        (free < gate.min_free_gb).then_some(Wait::Memory {
+            free,
+            floor: gate.min_free_gb,
+        })
     }
 }
 
@@ -740,24 +908,23 @@ fn history() -> History {
         return h;
     };
     let len = f.metadata().map_or(0, |m| m.len());
-    let mut buf = Vec::new();
     if f.seek(SeekFrom::Start(len.saturating_sub(HISTORY_BYTES)))
         .is_err()
-        || f.read_to_end(&mut buf).is_err()
     {
         return h;
     }
-    // The first line may be cut; it doesn't parse and is skipped.
-    for line in String::from_utf8_lossy(&buf).lines() {
-        if !line.contains("\"heavy_run_ms\"") {
-            continue;
-        }
-        if let Ok(e) = serde_json::from_str::<Event>(line)
+    // A line at a time: read whole, it would stay in the runner's memory while it waits. The first
+    // line may be cut; it doesn't parse and is skipped.
+    let (mut lines, mut line) = (io::BufReader::new(f), vec![]);
+    while lines.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+        if String::from_utf8_lossy(&line).contains("\"heavy_run_ms\"")
+            && let Ok(e) = serde_json::from_slice::<Event>(&line)
             && e.command == "heavy"
             && let (Some(label), Some(ms)) = (&e.label, e.heavy_run_ms)
         {
             h.push(label, ms);
         }
+        line.clear();
     }
     h
 }
@@ -955,6 +1122,17 @@ struct Job {
 }
 
 impl Job {
+    /// What it must find before it starts, with `on`'s ways to look at the machine.
+    fn gate<'a>(&self, on: &Gate<'a>) -> Gate<'a> {
+        Gate {
+            slots: self.slots,
+            express: self.express,
+            min_free_gb: self.min_free_gb,
+            min_disk_gb: self.min_disk_gb,
+            ..*on
+        }
+    }
+
     /// The same command, with the same label, in the same unchanged tree: its run would show
     /// nothing a new one wouldn't.
     fn twin(&self, other: &Job) -> bool {
@@ -1297,12 +1475,18 @@ fn submit(q: &Queue, job: &Job) -> io::Result<(PathBuf, File)> {
         .stdin(Stdio::null())
         .stdout(out)
         .stderr(err);
+    detach(&mut c)?;
+    Ok((dir, watch))
+}
+
+/// Starts `c` in a session of its own, as a grandchild, so it isn't a descendant anything walks
+/// down to.
+pub fn detach(c: &mut Command) -> io::Result<()> {
     unsafe {
         c.pre_exec(|| {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            // The runner is the grandchild, so it isn't a descendant anything walks down to.
             match libc::fork() {
                 -1 => Err(io::Error::last_os_error()),
                 0 => Ok(()),
@@ -1310,8 +1494,7 @@ fn submit(q: &Queue, job: &Job) -> io::Result<(PathBuf, File)> {
             }
         });
     }
-    c.spawn()?.wait()?;
-    Ok((dir, watch))
+    c.spawn()?.wait().map(|_| ())
 }
 
 /// The detached runner: waits for the job's turn, runs it, and records how it ended. It logs the
@@ -1380,9 +1563,16 @@ fn runner(q: &Queue, dir: &Path, worker: impl FnOnce() -> Option<String>) -> io:
             followed,
         },
     )?;
-    if let Some(w) = &worker {
+    // A parked worker hears of its jobs when it comes back, which a message now would do too soon.
+    let parked = |w: &str| {
+        crate::workers::Registry::default_dir()
+            .is_ok_and(|d| crate::park::reports(&crate::workers::Registry::at(d), w, &q.root, &id))
+    };
+    if let Some(w) = worker.as_ref().filter(|w| !parked(w)) {
         tell(w, &id, &job, code);
     }
+    // Its worker may be parked, and wait for this to come back.
+    crate::push::quietly();
     Ok(code)
 }
 
@@ -1421,9 +1611,13 @@ fn follow(dir: &Path, job: Option<&Job>, watch: Option<File>) -> io::Result<i32>
     let started = Instant::now();
     let mut runner_pid: Option<i32> = None;
     let mut forwarded = false;
+    let bell = Bell::new()?;
+    bell.on_signal();
+    // Rings when the runner lets go of its lock, which it holds for as long as it lives.
+    let mut ended: Option<Pending> = None;
+    let mut pause = OUTPUT;
     loop {
-        out.pump(&mut io::stdout());
-        err.pump(&mut io::stderr());
+        let more = out.pump(&mut io::stdout()) | err.pump(&mut io::stderr());
         if let Some(o) = read_json::<Outcome>(&dir.join("result.json")) {
             out.pump(&mut io::stdout());
             err.pump(&mut io::stderr());
@@ -1453,7 +1647,12 @@ fn follow(dir: &Path, job: Option<&Job>, watch: Option<File>) -> io::Result<i32>
             None => {}
         }
         let up = runner_pid.is_some() || started.elapsed() < RUNNER_START;
-        if !up || (runner_pid.is_some() && !runner_alive(dir)) {
+        // Once `ended` has the lock, `runner_alive` would take this very process for the runner.
+        let gone = match &ended {
+            Some(e) => e.held(),
+            None => runner_pid.is_some() && !runner_alive(dir),
+        };
+        if !up || gone {
             if let Some(o) = read_json::<Outcome>(&dir.join("result.json")) {
                 out.pump(&mut io::stdout());
                 err.pump(&mut io::stderr());
@@ -1465,7 +1664,15 @@ fn follow(dir: &Path, job: Option<&Job>, watch: Option<File>) -> io::Result<i32>
             );
             return Ok(1);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        if ended.is_none() && runner_pid.is_some() {
+            ended = Some(bell.lock(File::open(dir.join("runner.lock"))?, true)?);
+        }
+        pause = if more || ended.is_none() {
+            OUTPUT
+        } else {
+            (pause * 2).min(FOLLOW)
+        };
+        bell.wait(pause);
     }
 }
 
@@ -1497,17 +1704,21 @@ impl Tail {
         }
     }
 
-    fn pump(&mut self, to: &mut impl Write) {
+    /// Says whether there was anything new.
+    fn pump(&mut self, to: &mut impl Write) -> bool {
         if self.file.is_none() {
             self.file = File::open(&self.path).ok();
         }
-        let Some(f) = &mut self.file else { return };
+        let Some(f) = &mut self.file else {
+            return false;
+        };
         let mut buf = Vec::new();
         if f.seek(SeekFrom::Start(self.at)).is_ok() && f.read_to_end(&mut buf).is_ok() {
             self.at += buf.len() as u64;
             // A reader that went away (a closed pipe) doesn't stop the job.
             let _ = to.write_all(&buf).and_then(|_| to.flush());
         }
+        !buf.is_empty()
     }
 }
 
@@ -1517,6 +1728,7 @@ static HITS: AtomicI32 = AtomicI32::new(0);
 extern "C" fn on_signal(sig: libc::c_int) {
     STOP.store(sig, Ordering::SeqCst);
     HITS.fetch_add(1, Ordering::SeqCst);
+    bell::signalled();
 }
 
 fn stopped() -> Option<i32> {
@@ -1545,10 +1757,16 @@ fn run(
         unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
     }
     let queued = Instant::now();
+    // A job's runner sleeps while it waits; a run in a terminal, of which there are few, polls,
+    // and so does one whose state dir can't hold a pipe.
+    let bell = me.job.as_ref().and_then(|id| Bell::at(&q.bell(id)).ok());
+    if let Some(b) = &bell {
+        b.on_signal();
+    }
     // The key comes first, so that runs waiting for it don't hold slots others could use. It is
     // released when `_key` drops, on every way out of here.
     let key = match &me.lock {
-        Some(k) => match take_lock(q, k, &me, interactive)? {
+        Some(k) => match take_lock(q, k, &me, bell.as_ref(), interactive)? {
             Some(held) => Some(held),
             None => {
                 ev.heavy_wait_ms = Some(queued.elapsed().as_millis() as u64);
@@ -1562,8 +1780,7 @@ fn run(
         ..me
     };
     let mut ticket = q.enqueue(&me)?;
-    let mut said: Option<(u8, usize, usize)> = None;
-    let mut shown = String::new();
+    let mut lead: Option<Pending> = None;
     let mut slot = loop {
         if let Some(sig) = stopped() {
             ev.heavy_wait_ms = Some(queued.elapsed().as_millis() as u64);
@@ -1578,23 +1795,25 @@ fn run(
                 break *slot;
             }
             Claim::Wait(w) => {
-                let why = w.to_string();
-                if why != shown {
-                    q.say_why(me.pid, &why);
-                    shown = why;
-                }
-                if said != Some(w.kind()) {
-                    // An agent sees this line only once the command is done; it is told once
-                    // so that the next call goes better.
-                    let hint = if interactive || said.is_some() {
-                        ""
-                    } else {
-                        BACKGROUND_HINT
-                    };
+                // An agent sees this line only once the command is done; it is told once so that
+                // the next call goes better.
+                let hint = match q.why(me.pid) {
+                    None if !interactive => BACKGROUND_HINT,
+                    _ => "",
+                };
+                if q.say_why(me.pid, &w) {
                     eprintln!("reeve heavy: {w}{hint}");
-                    said = Some(w.kind());
                 }
             }
+        }
+        if let Some(bell) = &bell {
+            if lead.is_none() {
+                lead = Some(bell.lock(File::create(q.root.join("leader.lock"))?, false)?);
+            }
+            if let Some(lead) = &lead {
+                q.await_turn(me.pid, gate, bell, lead)?;
+            }
+            continue;
         }
         let checked = Instant::now();
         while checked.elapsed() < RECHECK {
@@ -1604,6 +1823,11 @@ fn run(
             }
         }
     };
+    // Someone else leads the line from here on.
+    drop((lead, bell));
+    if let Some(id) = &me.job {
+        let _ = fs::remove_file(q.bell(id));
+    }
     if let Some(sig) = stopped() {
         q.drop(slot);
         return Ok(128 + sig);
@@ -1679,7 +1903,14 @@ fn run(
 }
 
 /// Waits for the lock on `key`, saying who holds it. None if a signal came first.
-fn take_lock(q: &Queue, key: &str, me: &Entry, interactive: bool) -> io::Result<Option<KeyLock>> {
+fn take_lock(
+    q: &Queue,
+    key: &str,
+    me: &Entry,
+    bell: Option<&Bell>,
+    interactive: bool,
+) -> io::Result<Option<KeyLock>> {
+    let mut queued: Option<Pending> = None;
     let mut ticket = None;
     let mut said: Option<Option<u32>> = None;
     loop {
@@ -1687,7 +1918,11 @@ fn take_lock(q: &Queue, key: &str, me: &Entry, interactive: bool) -> io::Result<
             ticket.into_iter().for_each(|t| q.drop(t));
             return Ok(None);
         }
-        match q.try_lock(key, me)? {
+        let got = match queued.as_ref().and_then(Pending::take) {
+            Some(f) => Ok(KeyLock::taken(f, me)?),
+            None => q.try_lock(key, me)?,
+        };
+        match got {
             Ok(held) => {
                 ticket.into_iter().for_each(|t| q.drop(t));
                 return Ok(Some(held));
@@ -1716,7 +1951,15 @@ fn take_lock(q: &Queue, key: &str, me: &Entry, interactive: bool) -> io::Result<
                 }
             }
         }
-        nap(POLL);
+        match bell {
+            Some(bell) => {
+                if queued.is_none() {
+                    queued = Some(bell.lock(q.key_file(key)?, false)?);
+                }
+                bell.wait(ASLEEP);
+            }
+            None => nap(POLL),
+        }
     }
 }
 
@@ -1912,6 +2155,24 @@ mod tests {
                 word: None,
             }),
             ..entry(pid, label, since)
+        }
+    }
+
+    fn job(label: &str) -> Job {
+        Job {
+            cmd: vec!["cargo".into()],
+            label: label.into(),
+            ev_label: "cargo".into(),
+            lock: None,
+            slots: Some(1),
+            express: 1,
+            min_free_gb: 2.0,
+            min_disk_gb: 0.0,
+            limit_ms: None,
+            cwd: "/w".into(),
+            priority: Priority::Normal,
+            exclusive: false,
+            tree: None,
         }
     }
 
@@ -2509,6 +2770,90 @@ mod tests {
         assert_eq!(labels(q.running()), ["game", "next"]);
     }
 
+    /// A waiter that is a detached job wanting `slots`, with the bell its runner would hear.
+    fn queued_job(q: &Queue, e: Entry, slots: usize) -> (Held, Bell) {
+        let id = format!("1-{}", e.pid);
+        let dir = q.jobs_dir().join(&id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("err.log"), "").unwrap();
+        let job = Job {
+            slots: Some(slots),
+            express: 0,
+            min_free_gb: 0.0,
+            ..job(&e.label)
+        };
+        write_json(&dir.join("job.json"), &job).unwrap();
+        let bell = Bell::at(&q.bell(&id)).unwrap();
+        let e = Entry { job: Some(id), ..e };
+        (q.enqueue(&e).unwrap(), bell)
+    }
+
+    fn rang(b: &Bell) -> bool {
+        let t = Instant::now();
+        b.wait(Duration::from_secs(1));
+        t.elapsed() < Duration::from_millis(900)
+    }
+
+    #[test]
+    fn one_look_calls_whose_turn_it_is_and_tells_the_others_why_they_wait() {
+        let (_d, q) = queue();
+        let (mut first, _b1) = queued_job(&q, entry(1, "first", 1), 1);
+        let (second, b2) = queued_job(&q, entry(2, "second", 2), 1);
+        let (third, b3) = queued_job(&q, entry(3, "third", 3), 1);
+        let log = |pid| fs::read_to_string(q.jobs_dir().join(format!("1-{pid}/err.log"))).unwrap();
+        assert!(q.look(1, &gate(1)).unwrap(), "its own turn");
+        assert_eq!(log(3), "", "a waiter says its first line itself");
+        let run = slot(q.try_claim(&mut first, &gate(1)).unwrap());
+        for e in [&second, &third] {
+            assert!(q.say_why(e.entry.pid, &Wait::Ahead(9)));
+        }
+        // Led by the last in line: nobody can start, and each hears of its place once.
+        for _ in 0..2 {
+            assert!(!q.look(3, &gate(1)).unwrap());
+        }
+        assert_eq!(
+            log(2),
+            "reeve heavy: waiting for a slot: 0 ahead, 1 running\n"
+        );
+        assert_eq!(
+            log(3),
+            "reeve heavy: waiting for a slot: 1 ahead, 1 running\n"
+        );
+        assert!(!rang(&b3));
+        q.drop(run);
+        assert!(!q.look(3, &gate(1)).unwrap());
+        assert!(rang(&b2) && !rang(&b3));
+        assert!(q.why(3).unwrap().contains("1 ahead"));
+    }
+
+    #[test]
+    fn a_look_judges_each_waiter_by_its_own_settings() {
+        let (_d, q) = queue();
+        let (mut first, _b) = queued_job(&q, entry(1, "first", 1), 1);
+        let _run = slot(q.try_claim(&mut first, &gate(1)).unwrap());
+        let (_two, b2) = queued_job(&q, entry(2, "two", 2), 2);
+        let (_one, b1) = queued_job(&q, entry(3, "one", 3), 1);
+        assert!(!q.look(3, &gate(1)).unwrap());
+        assert!(
+            rang(&b2) && !rang(&b1),
+            "only the first allows a second run"
+        );
+        // Unless a live count is set, which wins for all of them.
+        set_slots(&q, Some("1"), 1, 1, 4).unwrap();
+        assert!(!q.look(3, &gate(1)).unwrap());
+        assert!(!rang(&b2));
+    }
+
+    #[test]
+    fn a_line_is_worth_repeating_only_when_more_than_the_free_figure_changed() {
+        let mem = |free| Wait::Memory { free, floor: 2.0 }.to_string();
+        let disk = |free| Wait::Disk { free, floor: 2.0 }.to_string();
+        assert_eq!(gist(&mem(1.0)), gist(&mem(1.5)));
+        assert_ne!(gist(&mem(1.0)), gist(&disk(1.0)));
+        let ahead = |n| Wait::Ahead(n).to_string();
+        assert_ne!(gist(&ahead(1)), gist(&ahead(2)));
+    }
+
     #[test]
     fn min_free_parses_gb_with_or_without_the_unit() {
         assert_eq!(parse_gb("2"), Ok(2.0));
@@ -2519,21 +2864,7 @@ mod tests {
 
     #[test]
     fn ls_says_why_each_waiter_waits_and_shows_unwatched_ends() {
-        let job = Job {
-            cmd: vec!["cargo".into()],
-            label: "build".into(),
-            ev_label: "cargo".into(),
-            lock: None,
-            slots: Some(1),
-            express: 1,
-            min_free_gb: 2.0,
-            min_disk_gb: 0.0,
-            limit_ms: None,
-            cwd: "/w".into(),
-            priority: Priority::Normal,
-            exclusive: false,
-            tree: None,
-        };
+        let job = job("build");
         let ended = Outcome {
             code: 101,
             finished: 0,

@@ -151,6 +151,8 @@ pub enum Agent {
     /// Waiting for the user: a permission prompt, a question or another dialog.
     Blocked,
     Absent,
+    /// Its session ended to come back once its heavy jobs have (see `park`).
+    Parked,
     /// The probe itself failed.
     Unknown,
 }
@@ -161,6 +163,7 @@ pub enum State {
     Running,
     Idle,
     Blocked,
+    Parked,
     Done,
     Gone,
     Unknown,
@@ -173,6 +176,7 @@ impl State {
             (Agent::Working, false) => State::Running,
             (Agent::Idle, false) => State::Idle,
             (Agent::Blocked, false) => State::Blocked,
+            (Agent::Parked, false) => State::Parked,
             (Agent::Absent, false) => State::Gone,
             (Agent::Unknown, false) => State::Unknown,
         }
@@ -230,6 +234,15 @@ fn state_dir(w: &Worker) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+impl Worker {
+    /// There while the worker is parked, or about to be (see `park`).
+    pub fn parked_path(&self) -> PathBuf {
+        state_dir(self)
+            .join("parked")
+            .join(format!("{}.json", self.name))
+    }
+}
+
 /// The thread id from `codex exec --json`'s `thread.started` event.
 pub fn exec_thread(log: &str) -> Option<String> {
     log.lines().find_map(|l| {
@@ -255,6 +268,7 @@ impl fmt::Display for State {
             State::Running => "running",
             State::Idle => "idle",
             State::Blocked => "blocked",
+            State::Parked => "parked",
             State::Done => "done",
             State::Gone => "gone",
             State::Unknown => "unknown",
@@ -284,6 +298,10 @@ impl Registry {
 
     pub fn report_path(&self, name: &str) -> PathBuf {
         self.dir.join("reports").join(format!("{name}.md"))
+    }
+
+    pub fn parked_dir(&self) -> PathBuf {
+        self.dir.join("parked")
     }
 
     pub fn handoff_path(&self, name: &str) -> PathBuf {
@@ -944,6 +962,7 @@ impl fmt::Display for Agent {
             Agent::Idle => "idle",
             Agent::Blocked => "blocked",
             Agent::Absent => "absent",
+            Agent::Parked => "parked",
             Agent::Unknown => "unknown",
         })
     }
@@ -953,7 +972,7 @@ impl fmt::Display for Agent {
 /// from what `claude agents` shows by name, as the fixed words the event log may hold; `None`
 /// when they agree or either side couldn't tell.
 pub fn mismatch(registry: Agent, claude: Agent) -> Option<String> {
-    let unsure = registry == Agent::Unknown || claude == Agent::Unknown;
+    let unsure = matches!(registry, Agent::Unknown | Agent::Parked) || claude == Agent::Unknown;
     (!unsure && registry != claude).then(|| format!("registry={registry} claude={claude}"))
 }
 
@@ -1037,11 +1056,44 @@ fn open_tab(name: &str, cwd: &Path) -> io::Result<(String, String, Option<String
     }
 }
 
+/// `herdr agent start` in the worker's pane, tried again while its shell isn't ready.
+fn agent_start(w: &Worker, args: &[String]) -> io::Result<Value> {
+    let once = || herdr(pane_start_args(&w.name, &w.handle, w.agent, args));
+    let mut started = once();
+    for _ in 0..20 {
+        match &started {
+            Err(e) if pane_not_ready(&e.to_string()) => {
+                std::thread::sleep(Duration::from_millis(250));
+                started = once();
+            }
+            _ => break,
+        }
+    }
+    started
+}
+
+/// Whether the agent is up after [`agent_start`], which can give up on one that is.
+fn came_up(w: &Worker, started: io::Result<Value>) -> io::Result<()> {
+    match started {
+        Err(e) if busy_at_start(&e.to_string()) => wait_for_agent(w)
+            .and_then(|_| herdr(["agent", "rename", &w.handle, &w.name]))
+            .map(|_| ())
+            .map_err(|_| e),
+        Err(e) if blocked_at_start(&e.to_string()) => Ok(()),
+        r => r.map(|_| ()),
+    }
+}
+
+/// Starts an agent in the tab of a worker whose agent has exited; the tab stays whatever happens.
+pub fn start_again(w: &Worker, args: &[String]) -> io::Result<()> {
+    came_up(w, agent_start(w, args))
+}
+
 /// Starts the agent in the tab's pane with the prompt as its argument; the tab is closed again
 /// if it didn't start. A Claude that refused an untrusted folder makes way for a plain `claude`
 /// showing the trust dialog, and the result says so.
 fn start_pane(w: &Worker, tab: &str, args: &[String]) -> io::Result<bool> {
-    let (name, pane, kind) = (&w.name[..], &w.handle[..], w.agent);
+    let (pane, kind) = (&w.handle[..], w.agent);
     if matches!(kind, Kind::OpenCode | Kind::Pi) {
         let state = w.report.parent().and_then(Path::parent);
         let inbox = crate::msg::home().ok();
@@ -1052,34 +1104,13 @@ fn start_pane(w: &Worker, tab: &str, args: &[String]) -> io::Result<bool> {
             return Err(e);
         }
     }
-    let start = |args: &[String]| {
-        let once = || herdr(pane_start_args(name, pane, kind, args));
-        let mut started = once();
-        for _ in 0..20 {
-            match &started {
-                Err(e) if pane_not_ready(&e.to_string()) => {
-                    std::thread::sleep(Duration::from_millis(250));
-                    started = once();
-                }
-                _ => break,
-            }
-        }
-        started
-    };
-    let mut started = start(args);
+    let mut started = agent_start(w, args);
     let trusting =
         started.is_err() && kind == Kind::Claude && read_tab(pane).is_ok_and(|t| untrusted(&t));
     if trusting {
-        started = start(&[]);
+        started = agent_start(w, &[]);
     }
-    let started = match started {
-        Err(e) if busy_at_start(&e.to_string()) => wait_for_agent(w)
-            .and_then(|_| herdr(["agent", "rename", pane, name]))
-            .map_err(|_| e),
-        Err(e) if blocked_at_start(&e.to_string()) => Ok(Value::Null),
-        r => r,
-    };
-    if let Err(e) = started {
+    if let Err(e) = came_up(w, started) {
         let _ = herdr(["tab", "close", tab]);
         return Err(e);
     }
@@ -1378,7 +1409,37 @@ fn pane_activity(w: &Worker, status: Agent, question: &mut Option<String>) -> Ag
             return Agent::Blocked;
         }
     }
+    // Only in a tab of its own: Herdr hands a closed one's id to a later tab.
+    if status == Agent::Absent && crate::park::told(w) {
+        return match has_tab(w) {
+            Ok(true) => Agent::Parked,
+            Ok(false) => Agent::Absent,
+            Err(_) => Agent::Unknown,
+        };
+    }
     status
+}
+
+/// The `claude` in the foreground of a pane: its pid and the arguments it was started with.
+pub fn claude_in(pane: &str) -> io::Result<Option<(u32, Vec<String>)>> {
+    let mut v = herdr(["pane", "process-info", "--pane", pane])?;
+    let found: Vec<Value> =
+        serde_json::from_value(v["result"]["process_info"]["foreground_processes"].take())
+            .unwrap_or_default();
+    Ok(found.iter().find_map(|p| {
+        let argv: Vec<String> = serde_json::from_value(p["argv"].clone()).ok()?;
+        let bin = Path::new(argv.first()?).file_name()?;
+        (bin == "claude").then_some((p["pid"].as_u64()? as u32, argv))
+    }))
+}
+
+/// Whether `w`'s tab is still open, with or without an agent in it.
+pub fn has_tab(w: &Worker) -> io::Result<bool> {
+    match herdr(["pane", "get", &w.handle]) {
+        Ok(v) => Ok(v["result"]["pane"]["terminal_id"].as_str() == w.terminal.as_deref()),
+        Err(e) if e.to_string().contains(r#""code":"pane_not_found""#) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 pub fn agent(w: &Worker) -> Agent {
@@ -1746,6 +1807,7 @@ pub fn brief(shown: &[(&str, State)], older: usize) -> String {
                 State::Running => "running",
                 State::Idle => "idle without a report",
                 State::Blocked => "blocked (waiting for the user)",
+                State::Parked => "parked until its heavy jobs end",
                 State::Done => "done (report ready)",
                 State::Gone => "gone without a report",
                 State::Unknown => "state unknown",
@@ -1977,7 +2039,7 @@ pub fn brief_order(rows: &mut [(&str, State, u64)]) {
     let rank = |s: &State| match s {
         State::Blocked => 0,
         State::Idle => 1,
-        State::Running | State::Starting | State::Unknown => 2,
+        State::Running | State::Starting | State::Parked | State::Unknown => 2,
         State::Done | State::Gone => 3,
     };
     rows.sort_by_key(|(_, s, started)| (rank(s), std::cmp::Reverse(*started)));
@@ -2251,7 +2313,7 @@ impl Watch {
                 continue;
             }
             self.questions.remove(&w.name);
-            let progress = matches!(s, State::Starting | State::Running);
+            let progress = matches!(s, State::Starting | State::Running | State::Parked);
             let news = match before {
                 _ if progress && self.stall_ms.is_some() => false,
                 None => {
@@ -2328,6 +2390,7 @@ fn change(w: &Worker, before: Option<State>, s: State) -> String {
         State::Starting => format!("{name} starting"),
         State::Running if before == Some(State::Starting) => format!("{name} running"),
         State::Running => format!("{name} running again"),
+        State::Parked => format!("{name} parked: it comes back when its heavy jobs end"),
         State::Idle => format!(
             "{name} idle without a report: read {}; if it waits on its own job do nothing, else \
              nudge it with `reeve send {name} \"TEXT\"`, let it carry on, or ask the user",
@@ -2790,6 +2853,7 @@ pub fn close_quiet(r: &Registry, name: &str, preserve: bool) -> io::Result<Strin
             is_state(&w, s, t)
         )));
     }
+    let _ = fs::remove_file(w.parked_path());
     if a != Agent::Absent {
         let (cmd, args) = close_cmd(&w);
         stdout(cmd, &args)?;
