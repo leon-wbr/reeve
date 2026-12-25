@@ -1404,6 +1404,7 @@ mod tests {
             "Approve reads and work within its task",
             "deploys, production data changes, force-pushes and anything published",
             "`--agent codex`",
+            "`--worktree`",
         ] {
             assert!(SKILL_WORKERS.contains(part), "{part}");
         }
