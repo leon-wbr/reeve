@@ -142,8 +142,8 @@ mod tests {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap().to_string();
         assert!(reachable(&addr, Duration::ZERO));
-        drop(l);
-        assert!(!reachable(&addr, Duration::ZERO));
+        // Not the freed port: a test running beside this one can still hold or get it.
+        assert!(!reachable("127.0.0.1:1", Duration::ZERO));
     }
 
     #[test]
