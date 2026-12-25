@@ -985,7 +985,7 @@ pub fn age(secs: u64) -> String {
     }
 }
 
-fn stdout<S: AsRef<OsStr>>(cmd: &str, args: impl IntoIterator<Item = S>) -> io::Result<String> {
+pub fn stdout<S: AsRef<OsStr>>(cmd: &str, args: impl IntoIterator<Item = S>) -> io::Result<String> {
     let o = Command::new(cmd).args(args).stdin(Stdio::null()).output()?;
     if !o.status.success() {
         return Err(io::Error::other(format!(
@@ -1208,9 +1208,20 @@ pub fn pane_worker<'a>(all: &'a [Worker], pane: &str, terminal: &str) -> Option<
 /// its Herdr pane. A pane worker's name counts only in its own pane: elsewhere it is a session
 /// started from the worker's shell, which inherited the name.
 pub fn own_worker<'a>(all: &'a [Worker], c: &Caller) -> Option<&'a Worker> {
+    // Claude's daemon hosts every background session with the environment of the first, so
+    // that one's REEVE_WORKER; the handle is the start of the session's id.
+    let hosted =
+        |w: &Worker| w.backend == Backend::Bg && w.agent == Kind::Claude && !w.handle.is_empty();
+    if let Some(sid) = &c.claude_session
+        && let Some(w) = all.iter().find(|w| hosted(w) && sid.starts_with(&w.handle))
+    {
+        return Some(w);
+    }
     let named = c.worker.as_ref().and_then(|n| {
         all.iter().find(|w| {
-            &w.name == n && (w.backend != Backend::Pane || c.pane.as_ref() == Some(&w.handle))
+            &w.name == n
+                && (w.backend != Backend::Pane || c.pane.as_ref() == Some(&w.handle))
+                && !(hosted(w) && c.claude_session.is_some())
         })
     });
     named.or_else(|| pane_worker(all, c.pane.as_deref()?, c.terminal.as_deref()?))
@@ -4561,6 +4572,36 @@ mod tests {
         // A session the user started in the reused pane is no worker.
         assert_eq!(who(Some("term_9")), None);
         assert_eq!(who(None), None);
+    }
+
+    #[test]
+    fn a_background_claude_is_told_by_its_session_not_the_name_its_daemon_passes_on() {
+        let bg = |name: &str, handle: &str| Worker {
+            backend: Backend::Bg,
+            handle: handle.into(),
+            ..worker(&Registry::at(temp("hosted")), name, "")
+        };
+        let all = [
+            bg("first", "6ac86d70"),
+            bg("second", "9884f784"),
+            bg("new", ""),
+        ];
+        let who = |session: &str| {
+            let c = Caller {
+                worker: Some("first".into()),
+                claude_session: Some(session.into()),
+                ..Caller::default()
+            };
+            let agents = r#"[{"id": "77", "sessionId": "77-c", "name": "new"}]"#;
+            caller_of(&all, &c, || Some(agents.into()), |_| None).map(|w| w.name.clone())
+        };
+        assert_eq!(who("6ac86d70-a").as_deref(), Some("first"));
+        assert_eq!(who("9884f784-b").as_deref(), Some("second"));
+        assert_eq!(
+            who("77-c").as_deref(),
+            Some("new"),
+            "its handle not yet known"
+        );
     }
 
     #[test]

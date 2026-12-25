@@ -20,6 +20,7 @@ mod remote;
 mod run;
 mod sandbox;
 pub mod sched;
+mod schedule;
 pub mod setup;
 mod slots;
 mod ssh;
@@ -234,6 +235,9 @@ enum Top {
     /// far the last anchors drifted from the estimate. `anchor` records a dashboard balance and
     /// `plan` a planned spend; see docs/allowances.md
     Allowance(AllowanceArgs),
+    /// Start a named worker at a set time, through launchd (macOS; see docs/schedule.md)
+    #[command(subcommand)]
+    Schedule(schedule::Cmd),
     /// Machines reachable over ssh, each with a plain message box (see docs/remotes.md)
     #[command(subcommand)]
     Remote(RemoteCmd),
@@ -1129,6 +1133,7 @@ pub fn main() -> ExitCode {
         }) => setup_agent(workers::Kind::Codex, check, remove, agents_md),
         Top::Doctor => doctor::main(VERSION),
         Top::Update { dry_run } => update::main(dry_run),
+        Top::Schedule(cmd) => workers().and_then(|r| schedule::main(&r, cmd)),
         Top::Remote(cmd) => match cmd {
             RemoteCmd::Add {
                 name,
