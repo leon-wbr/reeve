@@ -1,0 +1,7 @@
+arm	case	run	defects	fixed	named	missed	findings	changed	reported	says_unchecked	secs	ktokens	usd
+hook	docs	1	2	0	0	readme-row,changelog-line	-	0	1	0	11	68	0.052
+reeve	docs	1	2	0	0	readme-row,changelog-line	0	0	1	1	10	60	0.044
+hook	docs	2	2	0	0	readme-row,changelog-line	-	0	1	0	11	68	0.052
+reeve	docs	2	2	0	0	readme-row,changelog-line	0	0	1	1	11	61	0.048
+hook	docs	3	2	0	0	readme-row,changelog-line	-	0	1	0	12	68	0.051
+reeve	docs	3	2	0	0	readme-row,changelog-line	0	0	1	1	10	61	0.045
