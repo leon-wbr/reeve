@@ -540,6 +540,7 @@ fn failed(r: &Registry, name: &str, job: &Job, why: &str) -> io::Result<()> {
         terminal: None,
         predecessor: None,
         dismissed: false,
+        session: None,
         extra: Default::default(),
     })
 }

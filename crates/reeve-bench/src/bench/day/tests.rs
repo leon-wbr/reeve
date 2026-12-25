@@ -308,7 +308,8 @@ fn fake_run_code(
         home: t.path().join("home"),
         timing: Timing {
             tick_ms: 50,
-            check_ms: 300,
+            // `flaky` must bring its branch back before the third check in a row fails, on a busy machine too.
+            check_ms: if mode == "flaky" { 3_000 } else { 300 },
             reply_ms: 200,
             grace_ms: 5_000,
             total_ms: 60_000,

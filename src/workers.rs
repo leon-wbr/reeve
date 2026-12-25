@@ -133,6 +133,11 @@ pub struct Worker {
     /// Closed with `reeve close`, so `reeve waiting` leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dismissed: bool,
+    /// The Claude session or Codex thread its agent runs as, recorded by the session-start
+    /// hook. It outlasts the name in the agent's environment and its terminal: a pane Herdr
+    /// restores runs `claude --resume` in a new terminal, without `REEVE_WORKER`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     /// Fields from a newer reeve, kept so that rewriting the registry doesn't drop them.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, Value>,
@@ -1098,6 +1103,7 @@ fn after_trust(r: &Registry, w: &Worker, tab: &str, argv: &[String]) -> io::Resu
                 r.set(&w.name, w.started, |w| {
                     w.starting = true;
                     w.started = again;
+                    w.session = None;
                 })?;
                 return start(r, &w.name, Some(tab), argv);
             }
@@ -1126,7 +1132,8 @@ fn wait_for_agent(w: &Worker) -> io::Result<()> {
 pub fn worker_command(bin: &str, kind: Kind, name: &str) -> Command {
     let mut cmd = Command::new(bin);
     let foreign = kind.foreign_env();
-    for k in foreign.iter().chain(&["HERDR_PANE_ID"]) {
+    let session = (!kind.is_claude()).then_some("CLAUDE_CODE_SESSION_ID");
+    for k in foreign.into_iter().chain(session).chain(["HERDR_PANE_ID"]) {
         cmd.env_remove(k);
     }
     cmd.env(WORKER_ENV, name);
@@ -1175,6 +1182,7 @@ pub struct Caller {
     pub terminal: Option<String>,
     pub claude_session: Option<String>,
     pub codex_thread: Option<String>,
+    pub cwd: Option<PathBuf>,
 }
 
 impl Caller {
@@ -1187,8 +1195,47 @@ impl Caller {
             pane,
             claude_session: var("CLAUDE_CODE_SESSION_ID"),
             codex_thread: var("CODEX_THREAD_ID"),
+            cwd: std::env::current_dir().ok(),
         }
     }
+
+    /// The session or thread it runs as if it is a `kind` agent.
+    fn session(&self, kind: Kind) -> Option<&str> {
+        match kind {
+            Kind::Claude => self.claude_session.as_deref(),
+            Kind::Codex => self.codex_thread.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Records on worker `w` what its session `c` knows about itself, at session start: its session
+/// id, and the pane and terminal it runs in, which are new after Herdr restored it. A `claude -p`
+/// run in the worker's shell starts under the worker's name too, so an id is replaced only when
+/// the session was cleared, which gives it a new one, or compacted (`source` in the hook's
+/// payload). A worker that finished keeps its old pane: the user who resumes its conversation
+/// elsewhere would lose that tab to autoclose.
+pub fn record_session(r: &Registry, w: &Worker, c: &Caller, source: &str) -> io::Result<()> {
+    let mut new = w.clone();
+    let id = c.session(w.agent);
+    if w.session.is_none() || matches!(source, "clear" | "compact") {
+        new.session = id.map(String::from).or(new.session);
+    }
+    if w.backend == Backend::Pane
+        && !w.dismissed
+        && !w.report.exists()
+        && id.is_some()
+        && new.session.as_deref() == id
+        && let (Some(pane), Some(terminal)) = (&c.pane, &c.terminal)
+    {
+        (new.handle, new.terminal) = (pane.clone(), Some(terminal.clone()));
+    }
+    if new == *w {
+        return Ok(());
+    }
+    r.set(&w.name, w.started, |w| {
+        (w.session, w.handle, w.terminal) = (new.session, new.handle, new.terminal);
+    })
 }
 
 fn terminal_in(pane: &str) -> Option<String> {
@@ -1205,9 +1252,9 @@ pub fn pane_worker<'a>(all: &'a [Worker], pane: &str, terminal: &str) -> Option<
     })
 }
 
-/// The worker a session was started as, by the name reeve gave it, or else the pane worker in
-/// its Herdr pane. A pane worker's name counts only in its own pane: elsewhere it is a session
-/// started from the worker's shell, which inherited the name.
+/// The worker a session was started as: by the name reeve gave it, else by the session the
+/// worker recorded, else the pane worker in its Herdr pane. A pane worker's name counts only in
+/// its own pane: elsewhere it is a session started from the worker's shell, which inherited it.
 pub fn own_worker<'a>(all: &'a [Worker], c: &Caller) -> Option<&'a Worker> {
     // Claude's daemon hosts every background session with the environment of the first, so
     // that one's REEVE_WORKER; the handle is the start of the session's id.
@@ -1225,7 +1272,26 @@ pub fn own_worker<'a>(all: &'a [Worker], c: &Caller) -> Option<&'a Worker> {
                 && !(hosted(w) && c.claude_session.is_some())
         })
     });
-    named.or_else(|| pane_worker(all, c.pane.as_deref()?, c.terminal.as_deref()?))
+    named
+        .or_else(|| {
+            all.iter()
+                .filter(|w| w.session.is_some() && w.session.as_deref() == c.session(w.agent))
+                .max_by_key(|w| w.started)
+        })
+        .or_else(|| pane_worker(all, c.pane.as_deref()?, c.terminal.as_deref()?))
+}
+
+/// A guess for a resumed session that `caller` doesn't know: the latest open pane worker of its
+/// agent in its pane whose cwd holds the session's, and which recorded no session and no report.
+/// That is a pane Herdr restored, for a worker from before reeve recorded sessions, or a session
+/// the user resumed in a reused pane, so nothing is saved on the strength of it.
+pub fn restored_worker<'a>(all: &'a [Worker], c: &Caller) -> Option<&'a Worker> {
+    let (pane, cwd) = (c.pane.as_ref()?, c.cwd.as_ref()?);
+    all.iter()
+        .filter(|w| w.backend == Backend::Pane && &w.handle == pane && cwd.starts_with(&w.cwd))
+        .filter(|w| c.session(w.agent).is_some() && w.session.is_none())
+        .filter(|w| !w.dismissed && !w.report.exists())
+        .max_by_key(|w| w.started)
 }
 
 /// The named worker a session is: the one it was started as (`own_worker`); else the background
@@ -1237,24 +1303,24 @@ pub fn caller_of<'a>(
     agents: impl FnOnce() -> Option<String>,
     thread_of: impl Fn(&Worker) -> Option<String>,
 ) -> Option<&'a Worker> {
-    if let Some(w) = own_worker(all, c) {
-        return Some(w);
-    }
     let bg = |kind| {
         all.iter()
             .filter(move |w: &&Worker| w.backend == Backend::Bg && w.agent == kind)
     };
-    if let Some(sid) = &c.claude_session
-        && bg(Kind::Claude).next().is_some()
-    {
+    let bg_claude = || {
+        let sid = c.claude_session.as_deref()?;
+        bg(Kind::Claude).next()?;
         let listed: Vec<Value> = serde_json::from_str(&agents()?).ok()?;
-        let me = listed.iter().find(|a| a["sessionId"] == sid.as_str())?;
-        return bg(Kind::Claude).find(|w| {
+        let me = listed.iter().find(|a| a["sessionId"] == sid)?;
+        bg(Kind::Claude).find(|w| {
             (!w.handle.is_empty() && me["id"] == w.handle.as_str()) || me["name"] == w.name.as_str()
-        });
-    }
-    let thread = c.codex_thread.as_deref()?;
-    bg(Kind::Codex).find(|w| thread_of(w).as_deref() == Some(thread))
+        })
+    };
+    let bg_codex = || {
+        let thread = c.codex_thread.as_deref()?;
+        bg(Kind::Codex).find(|w| thread_of(w).as_deref() == Some(thread))
+    };
+    own_worker(all, c).or_else(bg_claude).or_else(bg_codex)
 }
 
 /// The named worker the calling session is, if any.
@@ -1603,6 +1669,7 @@ pub fn run(
         terminal,
         predecessor: None,
         dismissed: false,
+        session: None,
         extra: Default::default(),
     })?;
     if let Err(e) = spawn_start(name, tab.as_deref(), &argv) {
@@ -2855,6 +2922,7 @@ mod tests {
             terminal: None,
             predecessor: None,
             dismissed: false,
+            session: None,
             extra: Default::default(),
         }
     }
@@ -4555,6 +4623,7 @@ mod tests {
             terminal: Some("t1".into()),
             predecessor: None,
             dismissed: false,
+            session: None,
             extra: Default::default(),
         };
         let all = [
@@ -4618,6 +4687,7 @@ mod tests {
             terminal: terminal.map(String::from),
             predecessor: None,
             dismissed: false,
+            session: None,
             extra: Default::default(),
         };
         // Herdr hands the id of a closed pane to a later one; the old entries stay registered.
@@ -4638,6 +4708,52 @@ mod tests {
         // A session the user started in the reused pane is no worker.
         assert_eq!(who(Some("term_9")), None);
         assert_eq!(who(None), None);
+    }
+
+    #[test]
+    fn a_pane_herdr_restored_still_knows_its_worker_by_session_or_is_guessed_by_cwd() {
+        let r = Registry::at(temp("restored"));
+        let pane = |name: &str, session: Option<&str>| Worker {
+            backend: Backend::Pane,
+            handle: "wH4:p3".into(),
+            terminal: Some("term_1".into()),
+            cwd: format!("/work/{name}").into(),
+            session: session.map(String::from),
+            ..worker(&r, name, "")
+        };
+        let all = [pane("main", Some("s-main")), pane("legacy", None)];
+        // Restored: a new terminal, no REEVE_WORKER.
+        let caller = |session: &str, pane: &str, cwd: &str| Caller {
+            pane: Some(pane.into()),
+            terminal: Some("term_7".into()),
+            claude_session: Some(session.into()),
+            cwd: Some(cwd.into()),
+            ..Caller::default()
+        };
+        let known = |c: Caller| caller_of(&all, &c, || None, |_| None).map(|w| w.name.clone());
+        let main = known(caller("s-main", "wX:p9", "/elsewhere"));
+        assert_eq!(main.as_deref(), Some("main"));
+        assert_eq!(known(caller("s-other", "wH4:p3", "/work/legacy")), None);
+        let named = Caller {
+            worker: Some("legacy".into()),
+            ..caller("s-main", "wH4:p3", "/work/main")
+        };
+        assert_eq!(known(named).as_deref(), Some("legacy"));
+
+        let guess = |pane: &str, cwd: &str| {
+            restored_worker(&all, &caller("s-other", pane, cwd)).map(|w| w.name.clone())
+        };
+        assert_eq!(
+            guess("wH4:p3", "/work/legacy/sub").as_deref(),
+            Some("legacy")
+        );
+        assert_eq!(guess("wX:p9", "/work/legacy"), None);
+        assert_eq!(guess("wH4:p3", "/work/legacyx"), None);
+        assert_eq!(guess("wH4:p3", "/work/main"), None);
+        // A worker that has reported is done; its pane id may be another session's now.
+        fs::create_dir_all(r.report_path("legacy").parent().unwrap()).unwrap();
+        fs::write(r.report_path("legacy"), "done").unwrap();
+        assert_eq!(guess("wH4:p3", "/work/legacy"), None);
     }
 
     #[test]
@@ -4726,6 +4842,7 @@ mod tests {
         assert!(envs.contains(&(OsStr::new(WORKER_ENV), Some(OsStr::new("fix-a")))));
         assert!(envs.contains(&(OsStr::new("HERDR_PANE_ID"), None)));
         assert!(envs.contains(&(OsStr::new("CLAUDECODE"), None)));
+        assert!(envs.contains(&(OsStr::new("CLAUDE_CODE_SESSION_ID"), None)));
     }
 
     #[test]
