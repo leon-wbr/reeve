@@ -66,9 +66,9 @@ pub fn body(name: &str, report: &str) -> String {
         .map(|l| l.trim().trim_start_matches('#').trim())
         .filter(|l| !l.is_empty());
     let status = lines.next().unwrap_or("(empty report)");
-    let mut text = match lines.next() {
-        Some(next) => format!("{status}: {next}"),
-        None => status.to_string(),
+    let mut text = match crate::check::summary(lines) {
+        next if next.is_empty() => status.to_string(),
+        next => format!("{status}: {next}"),
     };
     if text.chars().count() > LINE_MAX {
         text = text.chars().take(LINE_MAX - 1).chain(['…']).collect();
@@ -165,7 +165,9 @@ pub fn quietly() {
     let (Ok(dir), Ok(store)) = (Registry::default_dir(), Store::open()) else {
         return;
     };
-    let _ = sweep(&Registry::at(dir), &store, SystemTime::now());
+    let r = Registry::at(dir);
+    crate::check::rescue(&r);
+    let _ = sweep(&r, &store, SystemTime::now());
 }
 
 #[cfg(test)]

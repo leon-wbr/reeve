@@ -3,6 +3,7 @@ mod allowance;
 mod autoclose;
 mod background;
 mod build_info;
+mod check;
 pub mod context;
 mod doctor;
 pub mod events;
@@ -100,6 +101,11 @@ enum Top {
         /// wrote its report
         #[arg(long, requires = "name")]
         keep_open: bool,
+        /// Have a fresh agent check the named worker's finished work against the checklist in FILE
+        /// (Markdown) before its report reaches you, or `off` for a project whose config turns
+        /// checks on (docs/check.md). Claude workers only
+        #[arg(long, requires = "name", value_name = "FILE|off")]
+        check: Option<String>,
         /// Start the agent in DIR, usually the project's root, so it loads that project's
         /// CLAUDE.md, .claude/ settings, skills and hooks from the start [default: here]
         #[arg(long, value_name = "DIR")]
@@ -495,6 +501,9 @@ enum Hook {
     /// Read a PreToolUse hook's JSON on stdin and send a Bash call that starts with
     /// `reeve heavy` to the background
     Background,
+    /// The Stop hook of a worker started with a check: once its report is written, a fresh agent
+    /// checks the work, and what it finds goes back to the worker
+    Check { name: String },
 }
 
 #[derive(Subcommand)]
@@ -807,6 +816,7 @@ pub fn main() -> ExitCode {
             agent,
             worktree,
             keep_open,
+            check,
             force,
             args,
             ..
@@ -838,7 +848,19 @@ pub fn main() -> ExitCode {
             }
             let started = moved.and_then(|_| workers()).and_then(|r| {
                 let parent = push::parent(&r, &workers::Caller::from_env());
-                workers::run(&r, &name, agent, backend, &args, parent)?;
+                let plan = check::Check::plan(check.as_deref(), &std::env::current_dir()?)?;
+                let plan = match plan {
+                    Some(_) if agent != workers::Kind::Claude => {
+                        let why = check::unchecked(&name, agent);
+                        if check.is_some() {
+                            return Err(io::Error::other(why));
+                        }
+                        eprintln!("reeve: {why}");
+                        None
+                    }
+                    p => p,
+                };
+                workers::run(&r, &name, agent, backend, &args, parent, plan)?;
                 if keep_open {
                     std::fs::write(autoclose::keep_open_path(&r, &name), "")?;
                 } else if autoclose::enabled() {
@@ -1061,6 +1083,17 @@ pub fn main() -> ExitCode {
         Top::Autoclose { name } => {
             ev.worker = Some(name.clone());
             workers().map(|r| autoclose::follow(&r, &name)).map(|_| 0)
+        }
+        Top::Hook(Hook::Check { name }) => {
+            ev.worker = Some(name.clone());
+            workers()
+                .and_then(|r| check::hook(&r, &name, io::stdin()))
+                .map(|out| {
+                    if let Some(out) = out {
+                        println!("{out}");
+                    }
+                    0
+                })
         }
         Top::Hook(Hook::Context | Hook::Background)
         | Top::Usage(UsageArgs {

@@ -566,3 +566,39 @@ How much a coordinator spends finding out how much of its plan is left, and whet
 - **Auto mode denies `reeve send`.** `reeve setup claude` doesn't allow it, so main's coordinator couldn't relay the late message, stopped, never claimed and closed nothing: all 8 workers were still open at the end.
 - **The #61 pilot isn't scored.** The driver then looked only in the run's repo, but `reeve run --worktree` puts worktrees in the trials repo's `.claude/worktrees`. Fixed before the next run. Auto-close closed 6 of 8 workers without the coordinator; the clean, pushed worktrees went and the rest stayed. Two sessions (w-clean-3, w-job) were still open at the end.
 - **Not run:** #61 n=3, and vanilla and main runs 2–3.
+
+## Checks of finished work (26 Dec)
+
+Does a check of finished work catch what the worker left, and is `reeve run --check` better at it than plain Claude Code? [check/run.py](check/run.py) hands a session one of seven finished branches ([check/cases.py](check/cases.py)): five hold seven known defects (a missing README row and changelog line, a requirement left out, an off-by-one, debug output, an empty test, an unasked change), two hold none. Only the report is left to write. A defect counts as caught when it is fixed or the report names it. Sonnet 5.5 for worker and checker, no user settings, auto mode, 21 runs per arm.
+
+- **none**: the task alone.
+- **prompt**: "review the branch against the task and check.md, and fix what you find" added to it.
+- **hook**: Claude Code's own Stop hook of type `agent`, given the task and check.md.
+- **reeve**: `reeve run --check check.md`.
+
+### Batch K1, n=3 per case ([results/check-sonnet-n3.tsv](results/check-sonnet-n3.tsv))
+
+| Arm | Defects caught | Clean branches changed | Seconds | Tokens K | Cost $ |
+|---|---|---|---|---|---|
+| none | 15/21 | 0/6 | 17 [10–52] | 83 [61–152] | 0.056 [0.044–0.078] |
+| prompt | 21/21 | 0/6 | 31 [11–94] | **84 [82–173]** | **0.056 [0.050–0.078]** |
+| hook | 21/21 | 0/6 | 33 [14–116] | 126 [80–262] | 0.083 [0.064–0.145] |
+| reeve | 21/21 | 0/6 | 27 [16–102] | 112 [78–373] | 0.085 [0.056–0.214] |
+
+- **reeve does not find more than plain Claude Code.** All three ways of checking caught every defect, and one line in the prompt did it at two thirds of the cost.
+- **Without a check, what only the checklist says is what gets through.** The six misses are the README row and the changelog line, three times each. The sessions found the bugs by themselves while writing the report, in every arm, so the check itself accounts for 6 of the 21.
+- **No false alarms from reeve's checker.** On the clean branches it found nothing in 6 of 6 runs. Of its 15 findings elsewhere, 6 were the planted ones and 9 were other true ones: a report that denied a test which exists, and tests too thin for the bug.
+- **This setup flatters the prompt arm.** Its session starts fresh on the finished branch, so it reviews with fresh eyes. A worker that wrote the code itself, deep in its context, was not measured. The defects are also small and few: every way of checking hit the ceiling, so this batch can't rank them by what they find. In the reeve arm one defect was named in the report, not fixed; the rest were fixed.
+- **The medians hide the runs with a second check.** By mean, reeve is the slowest and dearest arm: 44 s and $0.100, against 42 s and $0.093 for the hook, 32 s and $0.061 for the prompt, 20 s and $0.056 without a check.
+
+### Batch K2, the checker fails, n=3 ([results/check-broken-n3.tsv](results/check-broken-n3.tsv))
+
+The `docs` case with a checker that can't finish. The two fail differently: the hook gets a 2 s time limit, reeve's checker a model that doesn't exist. A first try gave the hook that missing model too, and there the hook did better: it still ran, and all 6 defects were fixed in 3 runs (rows not kept). So this compares what a failure looks like, not how often one happens. A usage limit was not tried on the hook.
+
+| Arm | Defects caught | Report says it was not checked |
+|---|---|---|
+| hook | 0/6 | 0/3 |
+| reeve | 0/6 | **3/3** |
+
+- **This is what reeve adds.** A native Stop hook that times out lets the session stop as if it had passed, and neither its report nor its last message says so. reeve's report starts with `Check: not checked (…)`.
+- **And the order of things** (from how the two work, not measured). With a plain hook the worker has already written its report when the check starts, so whoever waits for the report hears `done` first and the fixes later or never, and reeve may close the tab meanwhile. With `--check` the report comes once, after the check, with what was found, fixed and left open.

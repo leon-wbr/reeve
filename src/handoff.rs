@@ -454,7 +454,12 @@ pub fn handoff(
     }
     // The successor reports to whoever the predecessor reported to.
     let parent = from.and_then(|f| r.get(f).ok()).and_then(|w| w.parent);
-    if let Err(e) = workers::run(r, next, kind, backend, &args, parent) {
+    // So is its check, with the task it was given; only Claude has the hook a check needs.
+    let mut check = from.and_then(|f| crate::check::Check::of(r, f));
+    if kind != Kind::Claude && check.take().is_some() {
+        eprintln!("reeve: {}", crate::check::unchecked(next, kind));
+    }
+    if let Err(e) = workers::run(r, next, kind, backend, &args, parent, check) {
         let _ = fs::remove_file(r.forwards_path(next));
         let _ = fs::remove_file(r.predecessor_path(next));
         return Err(e);

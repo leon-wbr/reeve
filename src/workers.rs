@@ -197,7 +197,11 @@ pub fn state_of(w: &Worker, now: u64, agent: impl FnOnce() -> Agent) -> State {
         (None, true) => State::Gone,
         (None, false) => {
             let agent = agent();
-            State::of(agent, w.report.is_file())
+            match State::of(agent, w.report.is_file()) {
+                // Its report is written and being checked.
+                State::Idle | State::Gone if crate::check::pending(w) => State::Running,
+                s => s,
+            }
         }
     }
 }
@@ -328,6 +332,11 @@ impl Registry {
             .collect();
         pairs.sort();
         pairs
+    }
+
+    /// The checks under way, one file per worker (see `check`).
+    pub fn checks_dir(&self) -> PathBuf {
+        self.dir.join("checks")
     }
 
     fn file(&self) -> PathBuf {
@@ -1563,6 +1572,7 @@ pub fn run(
     backend: Backend,
     args: &[String],
     parent: Option<String>,
+    check: Option<crate::check::Check>,
 ) -> io::Result<()> {
     check_name(name).map_err(io::Error::other)?;
     let (flags, prompt) = split_prompt(args).map_err(io::Error::other)?;
@@ -1619,8 +1629,17 @@ pub fn run(
         let _ = fs::rename(&old, &report);
         return Err(io::Error::other(why));
     }
-    let own = agent_args(kind, name, &report, inbox.as_deref(), flags);
-    let prompt = with_report(prompt, &report);
+    let settings = crate::check::prepare(r, name, prompt, check)?;
+    let (writes, flags) = match &settings {
+        Some(s) => {
+            let hook = ["--settings".into(), s.display().to_string()];
+            let flags = flags.iter().cloned().chain(hook).collect();
+            (crate::check::draft_path(&report), flags)
+        }
+        None => (report.clone(), flags.clone()),
+    };
+    let own = agent_args(kind, name, &writes, inbox.as_deref(), &flags);
+    let prompt = with_report(prompt, &writes);
     let cwd = std::env::current_dir()?;
     // The tab opens now, so the user sees the worker starting; the agent starts in the background.
     let opened = match backend {
@@ -2508,6 +2527,7 @@ pub fn rm(r: &Registry, name: &str) -> io::Result<()> {
         )));
     }
     r.remove(name)?;
+    crate::check::forget(r, name);
     eprintln!("reeve: dropped worker {name}");
     Ok(())
 }

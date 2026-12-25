@@ -53,7 +53,7 @@ pub fn parse_report(text: &str) -> (String, String) {
     if !["done", "partial", "failed"].contains(&word) {
         return (String::new(), String::new());
     }
-    (word.to_string(), lines.next().unwrap_or("").to_string())
+    (word.to_string(), crate::check::summary(lines))
 }
 
 fn clip(s: &str) -> String {
@@ -110,7 +110,12 @@ fn lists(workers: &[Seen]) -> Lists<'_> {
                 l.done.push(w);
                 continue;
             }
-            State::Done if recent(w) && (w.status == "partial" || w.status == "failed") => {
+            State::Done
+                if recent(w)
+                    && (w.status == "partial"
+                        || w.status == "failed"
+                        || crate::check::needs_look(&w.summary)) =>
+            {
                 format!("{}, {when}: {}", w.status, w.summary)
             }
             State::Done if recent(w) => {
