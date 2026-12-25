@@ -19,6 +19,8 @@ reeve close fix-flaky    # close now, clean pushed worktree
 The last argument after `--` is the prompt, after agent flags; one with backticks, `$` or quotes goes in a `--prompt-file` (`-`: stdin). `--worktree` gives it its own git worktree. `--agent codex` runs Codex; `opencode` or `pi` a free, weaker, rate-limited OpenRouter model, in Herdr only: small, well-specified tasks with a check.
 For unattended work with a clear end, start with `/goal`, pass `--permission-mode auto` after `--`, and name the check; a model runs it each turn.
 
+`--check FILE`: a fresh agent checks the work first.
+
 Reports arrive as `NAME done: …`; follow each with `reeve watch NAME...` (Claude Code: the Monitor tool, `timeout_ms` 1800000, re-armed; elsewhere a background shell). It prints only what needs you, exits when each is done or gone; don't poll. Act on each line:
 
 - **done**: read it if needed; reeve closes it in 2 minutes, or says why not.

@@ -54,6 +54,7 @@ The words below are neutral so every setup can be measured. An *item* is one ben
 | **Hands-off share** | Items that pass the done-check with no intervention after the request | > 50% |
 | **Time to done** | Request → done-check passes, split into waiting on the person and waiting on the machine | the bar |
 | **False done** | Items claimed done that fail the done-check | 0 |
+| **Defects handed over** | Known defects in finished work that reach the person neither fixed nor named in the report; `bench/check/run.py` | 0 |
 | **Questions about the setup's own trouble** | Questions about disk, failed starts, permissions or stuck sessions | 0 |
 | **Failed starts** | Agent sessions that never get going | < 2% |
 | **Cost** | Tokens, or the share of the plan's limit used, per task | ≤ 1.2× the best setup |
