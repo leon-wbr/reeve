@@ -69,6 +69,7 @@ echo ']}}'"#,
              'pane get') if [ -f {pane} ]; then sed \"s/\\\"pane\\\":{{/&\\\"terminal_id\\\":\\\"term-$3\\\",/\" {pane}\n\
                else echo \"{{\\\"result\\\":{{\\\"pane\\\":{{\\\"terminal_id\\\":\\\"term-$3\\\"}}}}}}\"; fi ;;\n\
              'pane list') {bin}/herdr-list {pane} ;;\n\
+             'pane process-info') if [ -f {procs} ]; then cat {procs}; else echo '{{\"result\":{{}}}}'; fi ;;\n\
              'pane read') cat {text} ;;\n\
              'workspace list') if [ -f {ws} ]; then cat {ws}; else echo '{{\"result\":{{\"workspaces\":[]}}}}'; fi ;;\n\
              'agent prompt') if [ -f {busy} ]; then echo refused >> {log}; echo '{{\"error\":{{\"code\":\"agent_blocked\",\"message\":\"m\"}}}}' >&2; exit 1; fi\n\
@@ -83,6 +84,7 @@ echo ']}}'"#,
             log = log("herdr"),
             pane = dir.join("pane.json").display(),
             bin = bin.display(),
+            procs = dir.join("processes.json").display(),
             text = dir.join("pane-text").display(),
             ws = dir.join("workspaces.json").display(),
             hold = dir.join("hold").display(),
@@ -2166,4 +2168,324 @@ fn the_brief_lists_claudes_sessions_once_for_background_workers() {
     let o = reeve(&root, &project, &["ls", "--brief"]);
     assert!(o.status.success());
     assert_eq!(asked_claude(&root), before + 1);
+}
+
+/// Worker `w` in pane p1 with a session that `sleep` stands in for, at its prompt, and a heavy job
+/// of its own that runs until `go` exists and then exits 3.
+struct Session {
+    dir: PathBuf,
+    project: PathBuf,
+    claude: std::process::Child,
+    job: std::process::Child,
+}
+
+const IN_PANE: [(&str, &str); 3] = [
+    ("HERDR_ENV", "1"),
+    ("HERDR_PANE_ID", "p1"),
+    ("CLAUDE_CODE_SESSION_ID", "sid-1"),
+];
+
+/// Takes three seconds to exit once told to, as Claude does on a busy machine.
+const SLOW: &str = "trap 'sleep 3; exit' TERM; while :; do sleep 0.05; done";
+
+impl Session {
+    fn start(dir: &Path, project: &Path) -> Session {
+        Session::of(dir, project, "exec sleep 600")
+    }
+
+    fn of(dir: &Path, project: &Path, claude: &str) -> Session {
+        let run = [
+            "run", "--name", "w", "--pane", "--", "--model", "haiku", "go",
+        ];
+        assert!(reeve(dir, project, &run).status.success());
+        started(dir, "w");
+        let claude = Command::new("sh").args(["-c", claude]).spawn().unwrap();
+        let pane = r#"{"result":{"pane":{"agent":"claude","agent_status":"idle","agent_session":{"kind":"id","value":"sid-1"}}}}"#;
+        std::fs::write(dir.join("pane.json"), pane).unwrap();
+        std::fs::write(dir.join("pane-text"), "● Waiting.\n❯ \n").unwrap();
+        let procs = serde_json::json!({"result": {"process_info": {"foreground_processes": [
+            {"argv": ["caffeinate"], "pid": 1},
+            {"argv": ["claude", "--model", "haiku", "-n", "w", "go"], "pid": claude.id()},
+        ]}}});
+        std::fs::write(dir.join("processes.json"), procs.to_string()).unwrap();
+        std::fs::create_dir_all(dir.join("claude-config/projects/p")).unwrap();
+        let s = Session {
+            dir: dir.into(),
+            project: project.into(),
+            claude,
+            job: heavy_job(dir, project, "gate", "go"),
+        };
+        s.mode("plan");
+        s
+    }
+
+    fn mode(&self, mode: &str) {
+        let line = format!(r#"{{"type":"user","permissionMode":"{mode}"}}"#);
+        let at = self.dir.join("claude-config/projects/p/sid-1.jsonl");
+        std::fs::write(at, line).unwrap();
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.dir.join("state/reeve/parked/w.json")
+    }
+
+    fn reeve(&self, args: &[&str]) -> Output {
+        reeve_with(&self.dir, &self.project, args, &IN_PANE)
+    }
+
+    /// `reeve park`, once the job's runner has queued it.
+    fn park(&self) {
+        until("the worker to park", || {
+            let o = self.reeve(&["park"]);
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("end your turn now")
+        });
+    }
+
+    /// Waits for the session to be ended; its tab then holds a shell, and its background tasks,
+    /// the job's caller among them, are gone.
+    fn left(&mut self) {
+        until("the session to be ended", || {
+            self.claude.try_wait().unwrap().is_some()
+        });
+        std::fs::remove_file(self.dir.join("pane.json")).unwrap();
+        std::fs::remove_file(self.dir.join("processes.json")).unwrap();
+        unsafe { libc::kill(self.job.id() as i32, libc::SIGTERM) };
+        self.job.wait().unwrap();
+    }
+
+    fn resumed(&self) -> Vec<String> {
+        read(self.dir.join("herdr.log"))
+            .lines()
+            .filter(|l| l.starts_with("agent start") && l.contains("--resume"))
+            .map(String::from)
+            .collect()
+    }
+
+    fn state(&self) -> String {
+        let out = self.reeve(&["ls"]).stdout;
+        let out = String::from_utf8(out).unwrap();
+        let line = out.lines().find(|l| l.starts_with("w ")).unwrap();
+        line.split_whitespace().nth(1).unwrap().into()
+    }
+}
+
+/// A heavy job of worker `w` that runs until `go` exists in `dir`, and then exits 3.
+fn heavy_job(dir: &Path, project: &Path, label: &str, go: &str) -> std::process::Child {
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.05; done; exit 3",
+        dir.join(go).display()
+    );
+    let heavy = [
+        "heavy", "--slots", "2", "--label", label, "--", "sh", "-c", &script,
+    ];
+    command(dir, project, &heavy, &IN_PANE)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        let _ = std::fs::write(self.dir.join("go"), "");
+        for c in [&mut self.claude, &mut self.job] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    for _ in 0..1200 {
+        if ok() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[test]
+fn a_parked_worker_leaves_and_its_jobs_end_resumes_it_in_its_tab_once() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::start(&root, &project);
+    s.park();
+    assert_ne!(s.state(), "parked", "its session is still there");
+    s.left();
+    assert_eq!(s.state(), "parked");
+    // A gone worker is told of at once, a parked one isn't news.
+    let mut watch = command(&root, &project, &["watch", "w"], &IN_PANE)
+        .stdout(std::fs::File::create(root.join("watch")).unwrap())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    watch.kill().unwrap();
+    watch.wait().unwrap();
+    assert_eq!(read(root.join("watch")), "");
+    assert_eq!(s.resumed(), Vec::<String>::new());
+
+    std::fs::write(root.join("go"), "").unwrap();
+    let marker = s.marker();
+    until("the session to come back", || !marker.exists());
+    // Other sweeps find nothing left to do.
+    s.reeve(&["ls"]);
+    let resumed = s.resumed();
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    let want = "agent start w --kind claude --pane p1 --timeout 10000 -- --model haiku -n w \
+                --permission-mode plan --resume sid-1 reeve: you are back from `reeve park`: \
+                heavy job gate ended with exit 3 (";
+    assert!(resumed[0].starts_with(want), "{resumed:?}");
+    assert!(resumed[0].contains("start the Monitor on `reeve inbox --follow` again"));
+}
+
+#[test]
+fn a_message_brings_a_parked_worker_back_while_its_job_still_runs() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::start(&root, &project);
+    s.park();
+    s.left();
+    assert!(s.reeve(&["send", "w", "stop that"]).status.success());
+    until("the session to come back", || !s.resumed().is_empty());
+    assert!(
+        s.resumed()[0].contains("a message arrived"),
+        "{:?}",
+        s.resumed()
+    );
+}
+
+#[test]
+fn a_session_with_unsent_input_stays_and_unpark_calls_the_parking_off() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::start(&root, &project);
+    std::fs::write(root.join("pane-text"), "● Waiting.\n❯ and then\n").unwrap();
+    s.park();
+    std::thread::sleep(std::time::Duration::from_secs(4));
+    assert!(s.claude.try_wait().unwrap().is_none());
+    let o = s.reeve(&["unpark", "w"]);
+    assert!(String::from_utf8_lossy(&o.stdout).contains("hadn't left yet"));
+    std::fs::write(root.join("pane-text"), "● Waiting.\n❯ \n").unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(s.claude.try_wait().unwrap().is_none());
+    assert!(
+        !s.reeve(&["unpark", "w"]).status.success(),
+        "nothing to undo"
+    );
+}
+
+#[test]
+fn a_worker_whose_job_ends_before_it_left_stays_and_one_without_a_job_cannot_park() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::start(&root, &project);
+    std::fs::write(root.join("pane-text"), "● Working.\n❯ typing\n").unwrap();
+    s.park();
+    std::fs::write(root.join("go"), "").unwrap();
+    let marker = s.marker();
+    until("the parking to be dropped", || !marker.exists());
+    assert!(s.claude.try_wait().unwrap().is_none());
+    assert_eq!(s.resumed(), Vec::<String>::new());
+    let o = s.reeve(&["park"]);
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("no heavy job of yours"));
+}
+
+#[test]
+fn a_worker_parked_for_two_jobs_comes_back_when_both_have_ended() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::start(&root, &project);
+    let mut other = heavy_job(&root, &project, "e2e", "go-2");
+    until("both jobs to run", || {
+        let o = s.reeve(&["heavy", "ls"]);
+        String::from_utf8_lossy(&o.stdout)
+            .matches("running")
+            .count()
+            >= 2
+    });
+    s.park();
+    s.left();
+    unsafe { libc::kill(other.id() as i32, libc::SIGTERM) };
+    other.wait().unwrap();
+    std::fs::write(root.join("go-2"), "").unwrap();
+    until("the first job to end", || {
+        let o = s.reeve(&["heavy", "ls"]);
+        String::from_utf8_lossy(&o.stdout).contains("ended")
+    });
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    s.reeve(&["ls"]);
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    assert_eq!(s.resumed(), Vec::<String>::new());
+    std::fs::write(root.join("go"), "").unwrap();
+    until("the session to come back", || !s.marker().exists());
+    let resumed = s.resumed().join("\n");
+    for job in ["heavy job gate ended", "heavy job e2e ended"] {
+        assert!(resumed.contains(job), "{resumed}");
+    }
+}
+
+#[test]
+fn a_session_slow_to_exit_is_resumed_in_the_mode_it_left_in_even_if_unparked_meanwhile() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::of(&root, &project, SLOW);
+    s.park();
+    // The user changes it after `reeve park`.
+    s.mode("default");
+    until("the session to be told", || {
+        read(s.marker()).contains(r#""told":true"#)
+    });
+    assert!(s.claude.try_wait().unwrap().is_none(), "still exiting");
+    let unpark = command(&root, &project, &["unpark", "w"], &IN_PANE)
+        .stdout(Stdio::null())
+        .spawn();
+    s.left();
+    assert!(unpark.unwrap().wait().unwrap().success());
+    let resumed = s.resumed();
+    assert_eq!(resumed.len(), 1, "{resumed:?}");
+    assert!(resumed[0].contains("--permission-mode default --resume sid-1"));
+}
+
+#[test]
+fn a_parked_worker_whose_tab_was_closed_is_gone_and_says_how_to_resume_it() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let mut s = Session::start(&root, &project);
+    s.park();
+    s.left();
+    // Herdr gave the pane's id to a later tab.
+    let other = r#"{"result":{"pane":{"terminal_id":"term-other"}}}"#;
+    executable(&root.join("bin/herdr-other"), &format!("echo '{other}'"));
+    let real = root.join("bin/herdr");
+    std::fs::rename(&real, root.join("bin/herdr-real")).unwrap();
+    std::fs::rename(root.join("bin/herdr-other"), &real).unwrap();
+    // `command` writes the fakes again, so these run without it.
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_reeve"))
+            .args(args)
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", root.display()))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("REEVE_HOME", root.join("reeve-home"))
+            .env("REEVE_EVENTS", root.join("events.jsonl"))
+            .env("REEVE_HEAVY_DIR", root.join("heavy"))
+            .env("CLAUDE_CONFIG_DIR", root.join("claude-config"))
+            .output()
+            .unwrap()
+    };
+    let ls = String::from_utf8(run(&["ls"]).stdout).unwrap();
+    assert!(!ls.contains("parked"), "that tab is not its own: {ls}");
+    let o = run(&["unpark", "w"]);
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        err.contains("tab is closed; `claude --resume sid-1`"),
+        "{err}"
+    );
+    assert!(!root.join("state/reeve/parked/w.json").exists());
+    // One dropped from the registry leaves nothing that every hook would try to bring back.
+    std::fs::write(root.join("state/reeve/parked/other.json"), "{}").unwrap();
+    assert!(!run(&["unpark", "other"]).status.success());
+    assert!(!root.join("state/reeve/parked/other.json").exists());
 }

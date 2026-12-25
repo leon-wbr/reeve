@@ -2,6 +2,7 @@ pub mod agents;
 mod allowance;
 mod autoclose;
 mod background;
+mod bell;
 mod build_info;
 pub mod context;
 mod doctor;
@@ -15,6 +16,7 @@ pub mod mem;
 mod msg;
 mod nudge;
 mod openrouter_key;
+mod park;
 mod push;
 mod remote;
 mod run;
@@ -273,6 +275,15 @@ enum Top {
         #[arg(long)]
         preserve: bool,
     },
+    /// Run by a Claude worker in a Herdr tab that only waits for its `reeve heavy` jobs: once its
+    /// turn ends, its session exits, which frees its memory, and is resumed in the same tab when
+    /// the jobs have ended or a message arrives
+    Park,
+    /// Resume a parked worker now, or call off its parking if it hasn't left yet
+    Unpark { name: String },
+    /// End the session of a worker that parks, once its turn has; `reeve park` starts this
+    #[command(hide = true)]
+    Leave { name: String },
     /// Join another Wi-Fi network, run a command there, and always rejoin home (macOS). Exits
     /// with the command's code once the API answers again; 2 if the network couldn't be joined,
     /// 3 if home or the API didn't come back
@@ -992,6 +1003,15 @@ pub fn main() -> ExitCode {
             workers()
                 .and_then(|r| workers::close(&r, &name, preserve))
                 .map(|_| 0)
+        }
+        Top::Park => workers().and_then(|r| park::park(&r)),
+        Top::Unpark { name } => {
+            ev.worker = Some(name.clone());
+            workers().and_then(|r| park::unpark(&r, &name)).map(|_| 0)
+        }
+        Top::Leave { name } => {
+            ev.worker = Some(name.clone());
+            workers().and_then(|r| park::leave(&r, &name)).map(|_| 0)
         }
         Top::Start { name, tab, argv } => {
             ev.worker = Some(name.clone());

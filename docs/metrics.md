@@ -71,7 +71,7 @@ These come from everyday use, not the benchmark. They're measured locally, and n
 | **Rule outcomes** | Per automation: fired, succeeded, failed, overridden | overridden < 2% |
 | **Throughput** | Items done per working day | tracked, no target |
 | **Orchestrator wake-ups** | Turns of an orchestrator session started by a notification (a Monitor line, a background command ending), per hour, and its cost per day; `reeve-bench wake --since DATE` replays your own transcripts and prints totals only | tracked, lower |
-| **reeve's own cost** | What reeve itself takes from the machine and the sessions it serves: CPU of its waiting and watching processes, as a share of one core, and how long its hooks hold up a session's start and each tool call | tracked, lower |
+| **reeve's own cost** | What reeve itself takes from the machine and the sessions it serves: processes, memory and CPU (as a share of one core) of what waits and watches, with 50 jobs queued (`bench/field/heavy_waiting.py`); what a worker holds while it waits for a job and how soon it goes on after it (`bench/field/park.py`); and how long its hooks hold up a session's start and each tool call | tracked, lower |
 
 ## Starting point
 

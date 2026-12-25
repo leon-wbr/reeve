@@ -177,6 +177,7 @@ pub fn verdict(
     match (agent, report || forwards, tab) {
         (Agent::Absent, ..) => Verdict::Close,
         (Agent::Working, ..) => keep("is still working"),
+        (Agent::Parked, ..) => keep("is parked until its heavy jobs end"),
         (Agent::Blocked, ..) => keep("is waiting for an answer in its tab"),
         (Agent::Unknown, ..) => check("could not be checked"),
         (Agent::Idle, false, _) => check("has no report yet"),

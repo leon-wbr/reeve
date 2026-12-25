@@ -61,6 +61,7 @@ pub fn send(
     msg::write_atomic(&store.sent(), &m)?;
     let Some(r) = remote else {
         msg::write_atomic(&store.inbox(), &m)?;
+        crate::push::quietly();
         let mut question = None;
         if local
             .as_ref()

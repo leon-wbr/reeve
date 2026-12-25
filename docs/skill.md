@@ -15,7 +15,7 @@ The `reeve setup claude` (or `codex`) hook adds a "Context check" line past the 
 reeve handoff --name NAME-2 --notes handoff.md   # goal/done/next/questions
 ```
 
-It starts a successor told to read the file; stop then. Old-session messages go to its inbox; don't relay them.
+Then stop. Old-session messages go to its inbox; don't relay them.
 
 ## Heavy commands
 
@@ -29,9 +29,11 @@ reeve heavy ls           # who runs/waits, why
 reeve heavy stop PID     # the pid ls shows; never kill it
 ```
 
-If in doubt, queue it; one unit test can skip it. It limits load, not collisions. Prefer isolation (per-run database or port); for an unsplittable resource, `--lock KEY`: one run per key, freed on exit. `--exclusive` pauses others.
+If in doubt, queue it; one unit test can skip it. Prefer isolation (per-run database or port); else `--lock KEY`: one run per key. `--exclusive` pauses others.
 
 Runs time out 30m from their slot (exit 124): start e2e narrow; `--timeout 45m` for a full run.
+
+Only waiting? A Claude worker in Herdr runs `reeve park` and ends its turn: its session exits, freeing memory, until its jobs end.
 
 ## Messages
 
@@ -39,7 +41,7 @@ Runs time out 30m from their slot (exit 124): start e2e narrow; `--timeout 45m` 
 
 ## Allowances
 
-`reeve usage` rows show expiring budgets: left, pace, planned, and `$X expires in Nd` under 3 days with over 10% left. Balances: `reeve allowance anchor NAME USD`; plans: `reeve allowance plan NAME "WHAT" USD`; `reeve allowance` shows last drifts (negative = logs miss spend). When expiry nears, propose API-native spend within left/planned — e.g. `make shader-learn` — planned first. Never past a night's plan limit: plan windows are separate.
+`reeve usage` rows show expiring budgets: left, pace, planned, and `$X expires in Nd` under 3 days with over 10% left. Balances: `reeve allowance anchor NAME USD`; plans: `reeve allowance plan NAME "WHAT" USD`; `reeve allowance` shows last drifts (negative = logs miss spend). When expiry nears, propose API-native spend within left/planned (`make shader-learn`), planned first. Never past a night's plan limit: plan windows are separate.
 
 ## When reeve gets in the way
 
