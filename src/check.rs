@@ -87,6 +87,12 @@ impl Check {
             git(&["rev-parse", "--show-toplevel"]).as_deref(),
             git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).as_deref(),
         );
+        let projects = &config["check"]["projects"];
+        if !projects.is_null() && !projects.is_object() {
+            let why =
+                "\"projects\" under \"check\" in config.json isn't a map of project to checklist";
+            return Err(io::Error::other(why));
+        }
         let Some(c) = Check::from_config(flag, cwd, &project, &config) else {
             return Ok(None);
         };
@@ -415,7 +421,7 @@ pub fn hook(r: &Registry, name: &str, stdin: impl Read) -> io::Result<Option<Val
     }
     fs::create_dir_all(r.checks_dir())?;
     let _lock = lock(r, name, true);
-    let Ok(text) = fs::read_to_string(&draft) else {
+    let Ok(mut text) = fs::read_to_string(&draft) else {
         return Ok(None);
     };
     let state = state_path(r, name);
@@ -434,13 +440,19 @@ pub fn hook(r: &Registry, name: &str, stdin: impl Read) -> io::Result<Option<Val
         .filter(|d| d.is_dir())
         .or_else(|| Some(r.get(name).ok()?.cwd))
         .unwrap_or_default();
-    let answer = match parse_report(&text).0.as_str() {
+    let mut answer = match parse_report(&text).0.as_str() {
         "done" => ask(&check, &cwd, &text),
         "" => Err("its report doesn't start with `done`".into()),
         s => Err(format!("the worker reports {s}")),
     };
     if read(&state).is_none_or(|now| now.id != check.id) {
         return Ok(None); // Started again under this name meanwhile.
+    }
+    if let Ok(now) = fs::read_to_string(&draft)
+        && now != text
+    {
+        answer = Err("the report changed during the check".into());
+        text = now;
     }
     let why = match answer {
         Ok(a) => {

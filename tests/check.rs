@@ -18,6 +18,7 @@ d="$(dirname "$0")/../claude"
 case "$1" in
   agents) cat "$d/agents" ;;
   -p) echo "$*" >> "$d/checker-args"; pwd -P >> "$d/checker-cwd"; cat >> "$d/checker-prompts"
+      [ -f "$d/rewrite" ] && mv "$d/rewrite" "$(cat "$d/draft")"
       if [ -s "$d/answers" ]; then head -n 1 "$d/answers"; sed 1d "$d/answers" > "$d/a"; mv "$d/a" "$d/answers"
       else echo "You've hit your limit · resets 3pm"; exit 1; fi ;;
   *) echo "$*" >> "$d/worker-args"; echo 'backgrounded · abc123 · w' ;;
@@ -357,13 +358,18 @@ fn a_config_that_cannot_be_read_starts_nothing_and_a_linked_path_counts() {
     c.agent("gone");
     let path = c.env.p("config/reeve/config.json");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(&path, r#"{ "check": {}, }"#).unwrap();
-    let o = c.run(&["--", "go"]);
-    assert!(
-        !o.status.success() && err(&o).contains("config.json"),
-        "{}",
-        err(&o)
-    );
+    for bad in [
+        r#"{ "check": {}, }"#,
+        r#"{ "check": { "projects": ["x"] } }"#,
+    ] {
+        fs::write(&path, bad).unwrap();
+        let o = c.run(&["--", "go"]);
+        assert!(
+            !o.status.success() && err(&o).contains("config.json"),
+            "{}",
+            err(&o)
+        );
+    }
 
     let link = c.env.p("link");
     std::os::unix::fs::symlink(c.env.p("project"), &link).unwrap();
@@ -376,5 +382,22 @@ fn a_config_that_cannot_be_read_starts_nothing_and_a_linked_path_counts() {
             .last()
             .unwrap()
             .contains("w.draft.md")
+    );
+}
+
+#[test]
+fn a_report_that_changes_during_the_check_is_kept_and_not_checked() {
+    let c = Checked::start(&["--check", "check.md"], None);
+    let draft = c.report(".draft.md");
+    fs::write(&draft, "done\nFirst.").unwrap();
+    fs::write(c.env.p("claude/draft"), draft.to_str().unwrap()).unwrap();
+    fs::write(c.env.p("claude/rewrite"), "done\nSecond.").unwrap();
+    c.answers(&[found(&[])]);
+    assert_eq!(c.stop(), None);
+    let report = c.env.ok(&["report", "w"]);
+    assert!(report.contains("Second."), "{report}");
+    assert!(
+        report.contains("Check: not checked (the report changed"),
+        "{report}"
     );
 }
