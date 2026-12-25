@@ -2269,3 +2269,40 @@ fn bench_nudge_after_an_outage() {
         false => println!("bench nudge: nothing typed within 60 s; 1 intervention needed"),
     }
 }
+
+/// How often reeve asked `claude agents --json` so far.
+fn asked_claude(root: &Path) -> usize {
+    read(root.join("claude.log"))
+        .lines()
+        .filter(|l| *l == "agents --json")
+        .count()
+}
+
+#[test]
+fn only_a_plain_ls_lists_claudes_sessions_for_pane_workers() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let args = ["run", "--name", "w", "--pane", "--", "go"];
+    assert!(reeve(&root, &project, &args).status.success());
+    started(&root, "w");
+    for args in [&["ls", "--brief"][..], &["waiting"]] {
+        let before = asked_claude(&root);
+        assert!(reeve(&root, &project, args).status.success());
+        assert_eq!(asked_claude(&root), before, "{args:?}");
+    }
+    assert!(reeve(&root, &project, &["ls"]).status.success());
+    assert_eq!(asked_claude(&root), 1);
+}
+
+#[test]
+fn the_brief_lists_claudes_sessions_once_for_background_workers() {
+    let (d, project, _) = dirs();
+    let root = d.path().canonicalize().unwrap();
+    let args = ["run", "--name", "w", "--bg", "--", "go"];
+    assert!(reeve(&root, &project, &args).status.success());
+    started(&root, "w");
+    let before = asked_claude(&root);
+    let o = reeve(&root, &project, &["ls", "--brief"]);
+    assert!(o.status.success());
+    assert_eq!(asked_claude(&root), before + 1);
+}
