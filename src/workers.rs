@@ -2527,6 +2527,7 @@ pub fn rm(r: &Registry, name: &str) -> io::Result<()> {
         )));
     }
     r.remove(name)?;
+    crate::check::forget(r, name);
     eprintln!("reeve: dropped worker {name}");
     Ok(())
 }

@@ -588,7 +588,8 @@ Does a check of finished work catch what the worker left, and is `reeve run --ch
 - **reeve does not find more than plain Claude Code.** All three ways of checking caught every defect, and one line in the prompt did it at two thirds of the cost.
 - **Without a check, what only the checklist says is what gets through.** The six misses are the README row and the changelog line, three times each. The sessions found the bugs by themselves while writing the report, in every arm, so the check itself accounts for 6 of the 21.
 - **No false alarms from reeve's checker.** On the clean branches it found nothing in 6 of 6 runs. Of its 15 findings elsewhere, 6 were the planted ones and 9 were other true ones: a report that denied a test which exists, and tests too thin for the bug.
-- **This setup flatters the prompt arm.** Its session starts fresh on the finished branch, so it reviews with fresh eyes. A worker that wrote the code itself, deep in its context, was not measured. The defects are also small and few: every way of checking hit the ceiling, so this batch can't rank them by what they find.
+- **This setup flatters the prompt arm.** Its session starts fresh on the finished branch, so it reviews with fresh eyes. A worker that wrote the code itself, deep in its context, was not measured. The defects are also small and few: every way of checking hit the ceiling, so this batch can't rank them by what they find. In the reeve arm one defect was named in the report, not fixed; the rest were fixed.
+- **The medians hide the runs with a second check.** By mean, reeve is the slowest and dearest arm: 44 s and $0.100, against 42 s and $0.093 for the hook, 32 s and $0.061 for the prompt, 20 s and $0.056 without a check.
 
 ### Batch K2, the checker fails, n=3 ([results/check-broken-n3.tsv](results/check-broken-n3.tsv))
 

@@ -851,11 +851,11 @@ pub fn main() -> ExitCode {
                 let plan = check::Check::plan(check.as_deref(), &std::env::current_dir()?)?;
                 let plan = match plan {
                     Some(_) if agent != workers::Kind::Claude => {
-                        let why = format!("reeve can check only Claude workers, not {agent}");
+                        let why = check::unchecked(&name, agent);
                         if check.is_some() {
                             return Err(io::Error::other(why));
                         }
-                        eprintln!("reeve: {why}: {name}'s work will not be checked");
+                        eprintln!("reeve: {why}");
                         None
                     }
                     p => p,

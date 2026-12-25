@@ -290,3 +290,91 @@ fn a_project_in_the_config_is_checked_and_a_run_can_opt_out() {
         err(&o)
     );
 }
+
+#[test]
+fn a_sweep_before_the_worker_is_registered_leaves_its_check_alone() {
+    let c = Checked::start(&["--check", "check.md"], None);
+    let registry = c.env.p("state/reeve/workers.json");
+    let workers = fs::read(&registry).unwrap();
+    fs::write(&registry, "[]").unwrap();
+    c.env.ok(&["ls"]);
+    fs::write(&registry, workers).unwrap();
+    c.answers(&[found(&[bug(None)])]);
+    fs::write(c.report(".draft.md"), "done\nFixed.").unwrap();
+    assert!(c.stop().is_some());
+}
+
+#[test]
+fn a_report_whose_check_is_lost_still_arrives_as_not_checked() {
+    let c = Checked::start(&["--check", "check.md"], None);
+    fs::remove_file(c.env.p("state/reeve/checks/w.json")).unwrap();
+    fs::write(c.report(".draft.md"), "done\nFixed.").unwrap();
+    assert_eq!(c.stop(), None);
+    let m = c.messages();
+    assert!(m[0].starts_with("done: Check: not checked ("), "{m:?}");
+}
+
+#[test]
+fn a_report_written_again_after_the_check_keeps_what_it_found() {
+    let c = Checked::start(&["--check", "check.md"], None);
+    c.answers(&[found(&[bug(None)]), found(&[bug(Some(1))])]);
+    for _ in 0..2 {
+        fs::write(c.report(".draft.md"), "done\nFixed.").unwrap();
+        c.stop();
+    }
+    for text in ["Fixed, and more.", "And more again."] {
+        fs::write(c.report(".draft.md"), format!("done\n{text}")).unwrap();
+        assert_eq!(c.stop(), None);
+        let report = c.env.ok(&["report", "w"]);
+        assert!(report.contains(text), "{report}");
+        assert!(
+            report.contains("Check: 1 found, the fixes not checked"),
+            "{report}"
+        );
+        assert!(report.contains("1. parse() has no test"), "{report}");
+        let waiting = c.env.ok(&["waiting"]);
+        assert!(waiting.contains("Waiting on you (1)"), "{waiting}");
+    }
+}
+
+#[test]
+fn a_report_without_a_status_is_not_taken_for_checked() {
+    let c = Checked::start(&["--check", "check.md"], None);
+    fs::write(c.report(".draft.md"), "All finished.\nFixed.").unwrap();
+    assert_eq!(c.stop(), None);
+    assert!(
+        c.messages()[0].contains("not checked"),
+        "{:?}",
+        c.messages()
+    );
+    let waiting = c.env.ok(&["waiting"]);
+    assert!(waiting.contains("Waiting on you (1)"), "{waiting}");
+}
+
+#[test]
+fn a_config_that_cannot_be_read_starts_nothing_and_a_linked_path_counts() {
+    let c = Checked::start(&["--check", "check.md"], None);
+    c.agent("gone");
+    let path = c.env.p("config/reeve/config.json");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, r#"{ "check": {}, }"#).unwrap();
+    let o = c.run(&["--", "go"]);
+    assert!(
+        !o.status.success() && err(&o).contains("config.json"),
+        "{}",
+        err(&o)
+    );
+
+    let link = c.env.p("link");
+    std::os::unix::fs::symlink(c.env.p("project"), &link).unwrap();
+    let config = json!({ "check": { "projects": { link.to_str().unwrap(): "check.md" } } });
+    fs::write(&path, config.to_string()).unwrap();
+    assert!(c.run(&["--", "go"]).status.success());
+    assert!(
+        c.log("worker-args")
+            .lines()
+            .last()
+            .unwrap()
+            .contains("w.draft.md")
+    );
+}

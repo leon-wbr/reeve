@@ -4,6 +4,7 @@
 //! to a fresh `claude -p` that can only read. Findings go back to the worker as the hook's reason
 //! to carry on, a fixed number of times; then the report is published with what the check said.
 
+use crate::allowance::expand;
 use crate::waiting::parse_report;
 use crate::workers::{self, Agent, Registry, Worker};
 use serde::{Deserialize, Serialize};
@@ -41,8 +42,11 @@ struct Answer {
 }
 
 /// One worker's check, kept in `checks/NAME.json` until its report is published.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Check {
+    /// Tells this run's check from an earlier one of the same name.
+    #[serde(default)]
+    id: String,
     checklist: PathBuf,
     rounds: u64,
     minutes: u64,
@@ -64,14 +68,26 @@ impl Check {
     /// The check for a worker started in `cwd`: `--check FILE`, none for `--check off`, else the
     /// checklist the config file names for its project.
     pub fn plan(flag: Option<&str>, cwd: &Path) -> io::Result<Option<Check>> {
-        let config = crate::context::config_path().and_then(|p| fs::read_to_string(p).ok());
+        let path = crate::context::config_path().filter(|p| p.is_file() && flag != Some("off"));
+        let config = path
+            .map(|p| {
+                serde_json::from_str::<Value>(&fs::read_to_string(&p)?).map_err(|e| {
+                    let why = format!(
+                        "{} can't be read, so not whether to check: {e}",
+                        p.display()
+                    );
+                    io::Error::other(why)
+                })
+            })
+            .transpose()?
+            .unwrap_or_default();
         let git = |args: &[&str]| crate::run::git(cwd, args).ok().map(PathBuf::from);
         let project = workers::project_dir(
             cwd,
             git(&["rev-parse", "--show-toplevel"]).as_deref(),
             git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]).as_deref(),
         );
-        let Some(c) = Check::from_config(flag, cwd, &project, config.as_deref()) else {
+        let Some(c) = Check::from_config(flag, cwd, &project, &config) else {
             return Ok(None);
         };
         read_checklist(&c.checklist).map_err(io::Error::other)?;
@@ -82,20 +98,17 @@ impl Check {
         flag: Option<&str>,
         cwd: &Path,
         project: &Path,
-        config: Option<&str>,
+        config: &Value,
     ) -> Option<Check> {
-        let config: Value = config
-            .and_then(|c| serde_json::from_str(c).ok())
-            .unwrap_or_default();
         let config = &config["check"];
         let checklist = match flag {
             Some("off") => return None,
-            Some(file) => cwd.join(untilde(file)),
+            Some(file) => cwd.join(expand(file)),
             None => config["projects"]
                 .as_object()?
                 .iter()
-                .find(|(dir, _)| untilde(dir) == project)
-                .and_then(|(_, file)| Some(project.join(untilde(file.as_str()?))))?,
+                .find(|(dir, _)| real(&expand(dir)) == real(project))
+                .and_then(|(_, file)| Some(project.join(expand(file.as_str()?))))?,
         };
         Some(Check {
             checklist,
@@ -104,17 +117,13 @@ impl Check {
                 .as_u64()
                 .filter(|m| *m > 0)
                 .unwrap_or(MINUTES),
-            task: String::new(),
-            sent: 0,
-            found: vec![],
-            open: BTreeSet::new(),
-            notes: String::new(),
+            ..Check::default()
         })
     }
 
     /// What a handoff's successor takes over: the check of the session handing off, if it has one.
     pub fn of(r: &Registry, name: &str) -> Option<Check> {
-        serde_json::from_str(&fs::read_to_string(state_path(r, name)).ok()?).ok()
+        read(&state_path(r, name))
     }
 
     /// Takes in a checker's findings: a repeated one keeps its number, a new one gets the next.
@@ -224,6 +233,8 @@ impl Check {
         ) {
             ("done", Some((status, rest))) => format!("{status}\n\n{line}\n{rest}"),
             ("done", None) => format!("{}\n\n{line}", draft.trim()),
+            // `partial` puts it before the person, as a report nobody can sort.
+            ("", _) => format!("partial\n\n{line}\n\n{}", draft.trim()),
             _ => draft.trim().to_string(),
         };
         out += &format!(
@@ -254,6 +265,10 @@ impl Check {
     }
 }
 
+fn real(p: &Path) -> PathBuf {
+    p.canonicalize().unwrap_or_else(|_| p.into())
+}
+
 fn cut(s: &str, max: usize) -> String {
     let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
     match s.char_indices().nth(max) {
@@ -262,11 +277,9 @@ fn cut(s: &str, max: usize) -> String {
     }
 }
 
-fn untilde(p: &str) -> PathBuf {
-    match (p.strip_prefix("~/"), std::env::home_dir()) {
-        (Some(rest), Some(home)) => home.join(rest),
-        _ => p.into(),
-    }
+/// Why a worker of an agent other than Claude goes without its check.
+pub fn unchecked(name: &str, kind: workers::Kind) -> String {
+    format!("reeve can check only Claude workers, not {kind}: {name}'s work will not be checked")
 }
 
 fn read_checklist(p: &Path) -> Result<String, String> {
@@ -290,7 +303,8 @@ pub fn summary<'a>(mut lines: impl Iterator<Item = &'a str>) -> String {
 /// Whether a done report's summary says its check left something for the person.
 pub fn needs_look(summary: &str) -> bool {
     let line = summary.split(" · ").next().unwrap_or("");
-    line.starts_with(LINE) && !CLEAN.iter().any(|c| line.ends_with(c))
+    line.starts_with(LINE)
+        && (line.contains("still open: ") || !CLEAN.iter().any(|c| line.ends_with(c)))
 }
 
 fn state_path(r: &Registry, name: &str) -> PathBuf {
@@ -300,6 +314,11 @@ fn state_path(r: &Registry, name: &str) -> PathBuf {
 /// Where a checked worker writes its report.
 pub fn draft_path(report: &Path) -> PathBuf {
     report.with_extension("draft.md")
+}
+
+/// The check a published report went through, for when the worker writes its report again.
+fn finished_path(report: &Path) -> PathBuf {
+    report.with_extension("checked.json")
 }
 
 /// The report that went back to the worker with findings.
@@ -321,8 +340,9 @@ pub fn prepare(
     check: Option<Check>,
 ) -> io::Result<Option<PathBuf>> {
     let report = r.report_path(name);
-    for old in [state_path(r, name), draft_path(&report), sent_path(&report)] {
-        let _ = fs::remove_file(old);
+    forget(r, name);
+    for old in [draft_path, sent_path, finished_path] {
+        let _ = fs::remove_file(old(&report));
     }
     let Some(mut c) = check else {
         return Ok(None);
@@ -331,7 +351,8 @@ pub fn prepare(
         c.task = task.into();
     }
     fs::create_dir_all(r.checks_dir())?;
-    fs::write(state_path(r, name), serde_json::to_string(&c)?)?;
+    c.id = crate::msg::new_id(crate::msg::now_secs());
+    write(&state_path(r, name), &serde_json::to_string(&c)?)?;
     let settings = report.with_extension("check-settings.json");
     let exe = std::env::current_exe()?.display().to_string();
     let hook = json!({
@@ -348,47 +369,40 @@ pub fn prepare(
     Ok(Some(settings))
 }
 
-/// A worker's check, locked: a second hook or a sweep waits for, or skips, the one that has it.
-struct Held {
-    file: File,
-    check: Check,
+/// The lock on a worker's check: a second hook waits for the one that has it, a sweep skips it.
+fn lock(r: &Registry, name: &str, wait: bool) -> Option<File> {
+    let file = File::create(r.checks_dir().join(format!("{name}.lock"))).ok()?;
+    match wait {
+        true => file.lock().ok()?,
+        false => file.try_lock().ok()?,
+    }
+    Some(file)
 }
 
-impl Held {
-    /// `None` when there is no check, or with `wait` false when another process holds it.
-    fn open(r: &Registry, name: &str, wait: bool) -> Option<Held> {
-        let mut file = File::options()
-            .read(true)
-            .write(true)
-            .open(state_path(r, name))
-            .ok()?;
-        match wait {
-            true => file.lock().ok()?,
-            false => file.try_lock().ok()?,
-        }
-        let mut s = String::new();
-        file.read_to_string(&mut s).ok()?;
-        let check = serde_json::from_str(&s).ok()?;
-        Some(Held { file, check })
-    }
+fn read(path: &Path) -> Option<Check> {
+    serde_json::from_str(&fs::read_to_string(path).ok()?).ok()
+}
 
-    fn save(&mut self) -> io::Result<()> {
-        self.file.set_len(0)?;
-        self.file.rewind()?;
-        self.file
-            .write_all(serde_json::to_string(&self.check)?.as_bytes())
-    }
+/// Whole or not at all: a full disk must not leave half a check behind.
+fn write(path: &Path, text: &str) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(&tmp, path)
+}
 
-    /// Puts the report where everyone looks for it, whole, and ends the check.
-    fn publish(self, r: &Registry, name: &str, draft: &Path, why: Option<&str>) -> io::Result<()> {
-        let report = r.report_path(name);
-        let text = self.check.publish_text(&fs::read_to_string(draft)?, why);
-        let tmp = report.with_extension("md.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &report)?;
-        let _ = fs::remove_file(draft);
-        fs::remove_file(state_path(r, name))
-    }
+/// Puts the report where everyone looks for it, and ends the check.
+fn publish(r: &Registry, name: &str, c: &Check, text: &str, why: Option<&str>) -> io::Result<()> {
+    let report = r.report_path(name);
+    write(&finished_path(&report), &serde_json::to_string(c)?)?;
+    write(&report, &c.publish_text(text, why))?;
+    let _ = fs::remove_file(draft_path(&report));
+    forget(r, name);
+    Ok(())
+}
+
+/// Drops the check under way, as `reeve rm` does with its worker.
+pub fn forget(r: &Registry, name: &str) {
+    let _ = fs::remove_file(state_path(r, name));
 }
 
 /// `reeve hook check NAME`, the worker's Stop hook: nothing until its report is written, then the
@@ -399,14 +413,18 @@ pub fn hook(r: &Registry, name: &str, stdin: impl Read) -> io::Result<Option<Val
     if !draft.is_file() {
         return Ok(None);
     }
-    let Some(mut held) = Held::open(r, name, true) else {
-        // Written again after it was published: the newer one counts, as without a check.
-        if report.is_file() {
-            fs::rename(&draft, &report)?;
-        }
+    fs::create_dir_all(r.checks_dir())?;
+    let _lock = lock(r, name, true);
+    let Ok(text) = fs::read_to_string(&draft) else {
         return Ok(None);
     };
-    let Ok(text) = fs::read_to_string(&draft) else {
+    let state = state_path(r, name);
+    let Some(mut check) = read(&state) else {
+        let (last, why) = match read(&finished_path(&report)) {
+            Some(c) => (c, "the report was written again after the check"),
+            None => (Check::default(), "reeve lost track of the check"),
+        };
+        publish(r, name, &last, &text, Some(why))?;
         return Ok(None);
     };
     let payload: Value = serde_json::from_reader(stdin).unwrap_or_default();
@@ -416,28 +434,30 @@ pub fn hook(r: &Registry, name: &str, stdin: impl Read) -> io::Result<Option<Val
         .filter(|d| d.is_dir())
         .or_else(|| Some(r.get(name).ok()?.cwd))
         .unwrap_or_default();
-    let status = parse_report(&text).0;
-    let answer = match status.as_str() {
-        "done" => ask(&held.check, &cwd, &text),
+    let answer = match parse_report(&text).0.as_str() {
+        "done" => ask(&check, &cwd, &text),
         "" => Err("its report doesn't start with `done`".into()),
         s => Err(format!("the worker reports {s}")),
     };
+    if read(&state).is_none_or(|now| now.id != check.id) {
+        return Ok(None); // Started again under this name meanwhile.
+    }
     let why = match answer {
         Ok(a) => {
-            held.check.take(a);
+            check.take(a);
             None
         }
         Err(why) => Some(why),
     };
-    if why.is_none() && !held.check.open.is_empty() && held.check.sent < held.check.rounds {
-        held.check.sent += 1;
-        held.save()?;
+    if why.is_none() && !check.open.is_empty() && check.sent < check.rounds {
+        check.sent += 1;
+        write(&state, &serde_json::to_string(&check)?)?;
         let old = sent_path(&report);
         fs::rename(&draft, &old)?;
-        let reason = held.check.send_back(&draft, &old);
+        let reason = check.send_back(&draft, &old);
         return Ok(Some(json!({ "decision": "block", "reason": reason })));
     }
-    held.publish(r, name, &draft, why.as_deref())?;
+    publish(r, name, &check, &text, why.as_deref())?;
     Ok(None)
 }
 
@@ -571,18 +591,20 @@ fn answer(out: &str, ok: bool) -> Result<Answer, String> {
 pub fn rescue(r: &Registry) {
     for e in fs::read_dir(r.checks_dir()).into_iter().flatten().flatten() {
         let path = e.path();
-        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
+        let name = path.file_name().and_then(|n| n.to_str());
+        let Some(name) = name.and_then(|n| n.strip_suffix(".json")) else {
             continue;
         };
-        let Some(held) = Held::open(r, name, false) else {
+        // Not registered: `reeve run` is just starting it.
+        let (Some(_lock), Ok(w)) = (lock(r, name, false), r.get(name)) else {
             continue;
         };
         let report = r.report_path(name);
-        // Reported without a draft, as a handoff's note is, or dropped with `reeve rm`.
-        let Some(w) = r.get(name).ok().filter(|w| !w.report.is_file()) else {
-            let _ = fs::remove_file(&path);
+        // Reported without a draft, as a handoff's note is.
+        if report.is_file() {
+            forget(r, name);
             continue;
-        };
+        }
         let (draft, sent) = (draft_path(&report), sent_path(&report));
         let age = fs::metadata(&draft)
             .and_then(|m| m.modified())
@@ -598,8 +620,11 @@ pub fn rescue(r: &Registry) {
                 .then_some((&sent, "the worker ended before it answered")),
             _ => None,
         };
-        if let Some((text, why)) = lost {
-            let _ = held.publish(r, name, text, Some(why));
+        if let Some((path, why)) = lost
+            && let Ok(text) = fs::read_to_string(path)
+        {
+            let check = read(&state_path(r, name)).unwrap_or_default();
+            let _ = publish(r, name, &check, &text, Some(why));
         }
     }
 }
@@ -618,8 +643,8 @@ mod tests {
     }
 
     fn check() -> Check {
-        let config = r#"{"check":{"projects":{"/p":"check.md"}}}"#;
-        Check::from_config(None, Path::new("/p/sub"), Path::new("/p"), Some(config)).unwrap()
+        let config = json!({ "check": { "projects": { "/p": "check.md" } } });
+        Check::from_config(None, Path::new("/p/sub"), Path::new("/p"), &config).unwrap()
     }
 
     fn answered(c: &mut Check, findings: Vec<Finding>) {
@@ -630,18 +655,29 @@ mod tests {
     }
 
     #[test]
+    fn an_open_finding_never_reads_as_clean_whatever_it_says() {
+        let mut c = check();
+        answered(&mut c, vec![finding("search says nothing found", None)]);
+        assert!(needs_look(&c.line(None)), "{}", c.line(None));
+        answered(&mut c, vec![]);
+        assert!(!needs_look(&c.line(None)), "{}", c.line(None));
+    }
+
+    #[test]
     fn a_check_is_off_unless_the_run_or_the_project_turns_it_on() {
         let (cwd, project) = (Path::new("/p/sub"), Path::new("/p"));
-        let on = |flag, config| Check::from_config(flag, cwd, project, config);
-        let config =
-            r#"{"check":{"projects":{"/p":"docs/check.md","/q":"/x.md"},"rounds":2,"minutes":3}}"#;
-        assert!(on(None, None).is_none());
-        assert!(on(None, Some(r#"{"check":{"projects":{"/q":"/x.md"}}}"#)).is_none());
-        assert!(on(Some("off"), Some(config)).is_none());
-        let c = on(None, Some(config)).unwrap();
+        let on = |flag, config: &Value| Check::from_config(flag, cwd, project, config);
+        let config = json!({ "check": {
+            "projects": { "/p": "docs/check.md", "/q": "/x.md" }, "rounds": 2, "minutes": 3
+        }});
+        let other = json!({ "check": { "projects": { "/q": "/x.md" } } });
+        assert!(on(None, &Value::Null).is_none());
+        assert!(on(None, &other).is_none());
+        assert!(on(Some("off"), &config).is_none());
+        let c = on(None, &config).unwrap();
         assert_eq!(c.checklist, Path::new("/p/docs/check.md"));
         assert_eq!((c.rounds, c.minutes), (2, 3));
-        let c = on(Some("mine.md"), None).unwrap();
+        let c = on(Some("mine.md"), &Value::Null).unwrap();
         assert_eq!(c.checklist, Path::new("/p/sub/mine.md"));
         assert_eq!((c.rounds, c.minutes), (ROUNDS, MINUTES));
     }
