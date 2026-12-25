@@ -375,14 +375,14 @@ fn messages(payload: &Value) -> Option<String> {
     use crate::{inbox, msg, push, workers};
     push::quietly();
     let store = msg::Store::open().ok()?;
-    let now = msg::now_secs();
-    if inbox::unread_counts(&store, now).is_empty() {
+    let unread = inbox::unread(&store, msg::now_secs());
+    if unread.is_empty() {
         return None;
     }
     let r = workers::Registry::at(workers::Registry::default_dir().ok()?);
     let got: Vec<Value> = push::addresses(&r, &session(payload))
         .iter()
-        .flat_map(|a| inbox::claim(&store, a, now))
+        .flat_map(|a| inbox::claim_from(&store, &unread, a))
         .collect();
     (!got.is_empty()).then(|| inbox::context(&got))
 }

@@ -12,6 +12,7 @@ use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1792,21 +1793,36 @@ pub fn brief(shown: &[(&str, State)], older: usize) -> String {
     out + HEAVY_REMINDER
 }
 
-/// States for many workers, asking `claude agents` and `herdr pane list` only once, each with
+/// States for many workers, asking `claude agents` and `herdr pane list` at most once, each with
 /// whether it is finished [`history`]. A worker whose agent was never asked about (it failed to
-/// start, or is still starting) counts as having none. Each Claude worker is also looked up in
-/// `claude agents` by name, and a `registry_mismatch` event is logged when that starts to
-/// disagree with its pane or registered session, as `mismatches.json` remembers. Codex has no
-/// such list (`codex agents` is a TUI), so its workers log none.
+/// start, or is still starting) counts as having none.
 pub(crate) fn states(all: &[Worker]) -> Vec<(State, bool)> {
-    states_with_questions(all, &mut HashMap::new())
+    states_with_questions(all, &mut HashMap::new(), false)
 }
 
+/// [`states`], with the questions pending in Codex panes. `compare` also looks each Claude worker
+/// up in `claude agents` by name, and logs a `registry_mismatch` event when that starts to
+/// disagree with its pane or registered session, as `mismatches.json` remembers. That starts a
+/// whole Claude process, so only a plain `reeve ls` does it: the session-start hook holds up a
+/// session's first turn, and a watch polls every few seconds. Codex has no such list (`codex
+/// agents` is a TUI), so its workers log none.
 fn states_with_questions(
     all: &[Worker],
     questions: &mut HashMap<String, String>,
+    compare: bool,
 ) -> Vec<(State, bool)> {
-    let mut claude = None;
+    let started = |w: &&Worker| w.agent == Kind::Claude && w.error.is_none() && !w.starting;
+    let bg: Vec<&str> = all
+        .iter()
+        .filter(started)
+        .filter(|w| w.backend == Backend::Bg)
+        .map(|w| w.handle.as_str())
+        .collect();
+    let claude = if !bg.is_empty() || (compare && all.iter().any(|w| started(&w))) {
+        claude_list(&bg)
+    } else {
+        None
+    };
     let mut panes = None;
     let file = all.first().map(|w| state_dir(w).join("mismatches.json"));
     let logged: HashMap<String, String> = file
@@ -1835,11 +1851,14 @@ fn states_with_questions(
                         }
                         status
                     }
-                    (Backend::Bg, Kind::Claude) => bg_in(claude_list(&mut claude), &w.handle),
+                    (Backend::Bg, Kind::Claude) => {
+                        bg_in(claude.as_deref().map(Vec::as_slice), &w.handle)
+                    }
                     (Backend::Bg, _) => agent(w),
                 };
-                if w.agent == Kind::Claude {
-                    let m = mismatch(a, named_in(claude_list(&mut claude), &w.name));
+                if compare && w.agent == Kind::Claude {
+                    let sessions = claude.as_deref().map(Vec::as_slice);
+                    let m = mismatch(a, named_in(sessions, &w.name));
                     if note_mismatch(&mut last, &w.name, m.clone()) {
                         log_mismatch(&w.name, m.unwrap_or_default());
                     }
@@ -1863,14 +1882,61 @@ fn states_with_questions(
     out
 }
 
-/// `claude agents --json`, asked once and kept in `cache`.
-fn claude_list(cache: &mut Option<Option<Vec<Value>>>) -> Option<&[Value]> {
-    cache
-        .get_or_insert_with(|| {
-            let p = probe("claude", ["agents", "--json"]);
-            listed(p.as_deref().map_err(|e| e.as_str()))
-        })
-        .as_deref()
+/// What `claude agents --json` said when it was last asked about the background sessions `ids`.
+struct Listing {
+    ids: Vec<String>,
+    at: Instant,
+    sessions: Option<Arc<Vec<Value>>>,
+    /// It and the one before it both say that all of `ids` have ended. One alone may have come
+    /// too early to show a session that just started.
+    settled: bool,
+}
+
+/// How often a watch asks again about background sessions that have all ended: one can come
+/// back only when someone attaches to it.
+const ENDED_RECHECK: Duration = Duration::from_secs(60);
+
+impl Listing {
+    fn new(ids: &[&str], sessions: Option<Arc<Vec<Value>>>, before: Option<&Listing>) -> Listing {
+        let mut l = Listing {
+            ids: ids.iter().map(|s| s.to_string()).collect(),
+            at: Instant::now(),
+            sessions,
+            settled: false,
+        };
+        l.settled = l.all_ended() && before.is_some_and(|b| b.ids == l.ids && b.all_ended());
+        l
+    }
+
+    fn all_ended(&self) -> bool {
+        let sessions = self.sessions.as_deref().map(Vec::as_slice);
+        let ended = |id: &String| bg_in(sessions, id) == Agent::Absent;
+        self.ids.iter().all(ended)
+    }
+
+    /// Whether it still answers for `ids`, `age` after it was asked. Until it is settled, only
+    /// for the rest of a command that asks twice, and never for a watch's next poll.
+    fn answers(&self, ids: &[&str], age: Duration) -> bool {
+        let good_for = if self.settled {
+            ENDED_RECHECK
+        } else {
+            POLL / 2
+        };
+        self.ids == ids && age < good_for
+    }
+}
+
+/// `claude agents --json`, asked again only once the last [`Listing`] no longer answers.
+fn claude_list(ids: &[&str]) -> Option<Arc<Vec<Value>>> {
+    static LAST: std::sync::Mutex<Option<Listing>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(l) = last.as_ref().filter(|l| l.answers(ids, l.at.elapsed())) {
+        return l.sessions.clone();
+    }
+    let p = probe("claude", ["agents", "--json"]);
+    let sessions = listed(p.as_deref().map_err(|e| e.as_str())).map(Arc::new);
+    *last = Some(Listing::new(ids, sessions.clone(), last.as_ref()));
+    sessions
 }
 
 /// Records `m` as `name`'s mismatch in `last`, and says whether it is new and so worth logging.
@@ -1959,7 +2025,7 @@ pub fn ls(
     all: bool,
 ) -> io::Result<String> {
     let everyone = r.all()?;
-    let states = states(&everyone);
+    let states = states_with_questions(&everyone, &mut HashMap::new(), true);
     let older = if all {
         0
     } else {
@@ -2333,7 +2399,7 @@ pub fn watch(r: &Registry, names: &[String], stall: Option<Duration>) -> io::Res
         let polled: Vec<_> = all
             .iter()
             .cloned()
-            .zip(states_with_questions(&all, &mut why))
+            .zip(states_with_questions(&all, &mut why, false))
             .map(|(x, (s, _))| {
                 // A job of its own doesn't hide a usage limit, so it is read for on every poll.
                 let read = !w.reported_idle(&x.name) || busy.contains(&x.name);
@@ -4687,6 +4753,27 @@ mod tests {
             pane_listed(down.as_deref(), "w1:p1", Kind::Claude, Some("t1")),
             Agent::Unknown
         );
+    }
+
+    #[test]
+    fn a_session_list_answers_for_a_minute_once_two_in_a_row_say_all_ended() {
+        let list = |state: &str, before: Option<&Listing>| {
+            let sessions = vec![serde_json::json!({"id": "a1", "state": state})];
+            Listing::new(&["a1"], Some(Arc::new(sessions)), before)
+        };
+        let live = list("working", None);
+        assert!(live.answers(&["a1"], Duration::ZERO));
+        assert!(!live.answers(&["a1"], POLL), "a watch's next poll asks");
+        let first = list("stopped", Some(&live));
+        assert!(!first.answers(&["a1"], POLL), "it may have come too early");
+        let second = list("stopped", Some(&first));
+        assert!(second.answers(&["a1"], POLL));
+        assert!(!second.answers(&["a1"], ENDED_RECHECK));
+        assert!(!second.answers(&["a1", "b2"], POLL), "a new worker");
+        let failed = Listing::new(&["a1"], None, Some(&second));
+        assert!(!failed.answers(&["a1"], POLL), "a failed call says nothing");
+        assert!(!list("stopped", Some(&failed)).answers(&["a1"], POLL));
+        assert!(!list("working", Some(&second)).answers(&["a1"], POLL));
     }
 
     #[test]
